@@ -1,0 +1,578 @@
+//! Single-crossing `PermissionRuntime` orchestrating policy compilation,
+//! in-process bash analysis, grant & nudge state, layered evaluation, and
+//! post-combine invariants.
+
+use std::{collections::HashSet, path::Path};
+
+use regorus::Value as RegoValue;
+use serde::Serialize;
+use serde_json::{Value as JsonValue, json};
+
+use crate::{
+	combiner::{
+		InvariantContext, apply_judge_results, combine_layered_decisions,
+		enforce_post_combine_invariants, tighten_with_fail_closed,
+	},
+	engine::{PolicyEngineCache, evaluate_engine},
+	grants::{GrantStore, GrantStoreError},
+	nudges::NudgeStore,
+	shell::is_tool_command_line,
+	types::{
+		BashSegmentStatus, CoveringFolder, GrantScope, PermissionAction, PermissionDecision,
+		PermissionExplainResult, PermissionGrantSpec, PermissionJudgeVerdict, PermissionRequest,
+		PermissionTarget, PermissionTier, PolicyConfigSnapshot, PolicyScope, RestrictionPath,
+		ToolApprovalHint,
+	},
+};
+
+/// Evaluation context required when merging async LLM judge verdicts into a
+/// prior [`PermissionDecision`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JudgeContext<'a> {
+	pub has_provider_safety_checks: bool,
+	pub session_id:                 &'a str,
+	pub subject_name:               &'a str,
+	pub args_json:                  &'a str,
+}
+
+/// Stateful permissions runtime owning compiled Rego policy cache, persistent
+/// (`redb`) + session grant storage, and session nudge memory.
+#[derive(Debug)]
+pub struct PermissionRuntime {
+	cache:  PolicyEngineCache,
+	grants: GrantStore,
+	nudges: NudgeStore,
+}
+
+impl PermissionRuntime {
+	/// Create a runtime backed by `<agent_dir>/permissions.redb`.
+	#[must_use]
+	pub fn new(agent_dir: impl AsRef<Path>) -> Self {
+		Self {
+			cache:  PolicyEngineCache::new(),
+			grants: GrantStore::new(agent_dir),
+			nudges: NudgeStore::new(),
+		}
+	}
+
+	/// Single-crossing evaluation: computes bash facts in-process (for
+	/// `subject.kind == "bash"`), injects active grants & session nudges,
+	/// evaluates operator + project layers, combines with `tighten_only`, and
+	/// enforces hard runtime invariants.
+	#[must_use]
+	pub fn evaluate(
+		&self,
+		request: &PermissionRequest,
+		snapshot: &PolicyConfigSnapshot,
+	) -> PermissionDecision {
+		self.evaluate_core(request, snapshot, false).0
+	}
+
+	/// Evaluate and return detailed operator/project trace diagnostics.
+	#[must_use]
+	pub fn explain(
+		&self,
+		request: &PermissionRequest,
+		snapshot: &PolicyConfigSnapshot,
+	) -> PermissionExplainResult {
+		let (decision, trace) = self.evaluate_core(request, snapshot, true);
+		trace.unwrap_or_else(|| PermissionExplainResult {
+			operator_decision: decision.clone(),
+			decision,
+			project_decision: None,
+			operator_modules: Vec::new(),
+			project_modules: Vec::new(),
+			project_error: None,
+			prints: Vec::new(),
+		})
+	}
+
+	fn evaluate_core(
+		&self,
+		request: &PermissionRequest,
+		snapshot: &PolicyConfigSnapshot,
+		collect_trace: bool,
+	) -> (PermissionDecision, Option<PermissionExplainResult>) {
+		let bundle = match self.cache.get_or_compile(snapshot) {
+			Ok(bundle) => bundle,
+			Err(err) => {
+				return fail_closed_result(
+					format!("Permission policy compilation failed: {err}"),
+					"builtin.policy_compile_error",
+					request.subject.tier,
+					err,
+					collect_trace,
+				);
+			},
+		};
+
+		let has_project_engine = bundle.project_engine.is_some();
+		let built = match self.build_rego_inputs(request, snapshot, has_project_engine) {
+			Ok(built) => built,
+			Err(err) => {
+				return fail_closed_result(
+					format!("Permission input serialization failed: {err}"),
+					"builtin.policy_error",
+					request.subject.tier,
+					err,
+					collect_trace,
+				);
+			},
+		};
+
+		let BuiltRegoInputs { operator_input, project_base, effective_tier, args_json } = built;
+		let op_eval = evaluate_engine(
+			&bundle.operator_engine,
+			operator_input,
+			effective_tier,
+			"operator",
+			has_project_engine,
+		);
+		let mut prints = op_eval.prints;
+
+		// If operator plugin discovery failed, fail closed WITHOUT downgrading an
+		// operator hard Deny and without letting a generic prompt reason hide the
+		// discovery error.
+		let operator_decision = if let Some(err) = &snapshot.operator_plugin_error {
+			let fail = PermissionDecision::fail_closed(
+				format!("Operator plugin policy discovery failed: {err}"),
+				"builtin.plugin_policy_load_error",
+				effective_tier,
+			);
+			tighten_with_fail_closed(op_eval.decision, fail)
+		} else {
+			op_eval.decision
+		};
+
+		let mut project_decision = if let Some(proj_engine) = &bundle.project_engine {
+			let operator_path_grant_approved = op_eval.operator_path_grant_approved
+				&& operator_decision.action == PermissionAction::Approve;
+			let operator_offers_path_grants = op_eval.operator_offers_path_grants
+				&& operator_decision.action == PermissionAction::Prompt;
+			match finish_project_input(
+				project_base,
+				op_eval.capabilities,
+				operator_path_grant_approved,
+				operator_offers_path_grants,
+			) {
+				Ok(proj_input) => {
+					let proj_eval =
+						evaluate_engine(proj_engine, proj_input, effective_tier, "project", false);
+					prints.extend(proj_eval.prints);
+					Some(proj_eval.decision)
+				},
+				Err(err) => Some(PermissionDecision::fail_closed(
+					format!("Project input serialization failed: {err}"),
+					"builtin.policy_error",
+					effective_tier,
+				)),
+			}
+		} else {
+			bundle.project_compile_error.as_ref().map(|err| {
+				PermissionDecision::fail_closed(
+					format!("Project policy failed to load: {err}"),
+					"builtin.project_policy_error",
+					effective_tier,
+				)
+			})
+		};
+
+		// If project plugin discovery failed, tighten the project layer
+		// fail-closed (isolated from operator denies and user plugins).
+		if let Some(err) = &snapshot.project_plugin_error {
+			let fail = PermissionDecision::fail_closed(
+				format!("Project plugin policy discovery failed: {err}"),
+				"builtin.project_plugin_policy_error",
+				effective_tier,
+			);
+			project_decision = Some(match project_decision {
+				Some(existing) => tighten_with_fail_closed(existing, fail),
+				None => fail,
+			});
+		}
+		let op_for_trace = collect_trace.then(|| operator_decision.clone());
+		let proj_for_trace = collect_trace.then(|| project_decision.clone()).flatten();
+
+		let combined = combine_layered_decisions(operator_decision, project_decision, &snapshot.cwd);
+		let final_decision = enforce_post_combine_invariants(combined, &InvariantContext {
+			has_provider_safety_checks: !request.provider_safety_checks.is_empty(),
+			session_id:                 &request.session_id,
+			subject_name:               &request.subject.name,
+			args_json:                  &args_json,
+			nudges:                     &self.nudges,
+		});
+
+		let trace = collect_trace.then(|| PermissionExplainResult {
+			operator_decision: op_for_trace.unwrap_or_else(|| final_decision.clone()),
+			decision: final_decision.clone(),
+			project_decision: proj_for_trace,
+			operator_modules: bundle.operator_modules.clone(),
+			project_modules: bundle.project_modules.clone(),
+			project_error: bundle
+				.project_compile_error
+				.clone()
+				.or_else(|| snapshot.project_plugin_error.clone()),
+			prints,
+		});
+		(final_decision, trace)
+	}
+
+	/// Merge async LLM judge verdicts into a prior decision using the same
+	/// Rust precedence and loop-breaker invariants.
+	#[must_use]
+	pub fn apply_judge_results(
+		&self,
+		base: PermissionDecision,
+		verdicts: &[PermissionJudgeVerdict],
+		ctx: &JudgeContext<'_>,
+	) -> PermissionDecision {
+		apply_judge_results(base, verdicts, &InvariantContext {
+			has_provider_safety_checks: ctx.has_provider_safety_checks,
+			session_id:                 ctx.session_id,
+			subject_name:               ctx.subject_name,
+			args_json:                  ctx.args_json,
+			nudges:                     &self.nudges,
+		})
+	}
+
+	/// Evaluate compound `&&` bash segments for approval prompt formatting.
+	#[must_use]
+	pub fn evaluate_bash_segments(
+		&self,
+		command: &str,
+		shell: Option<&str>,
+		snapshot: &PolicyConfigSnapshot,
+	) -> Option<Vec<BashSegmentStatus>> {
+		if !snapshot.authority.bash.allow_compound_commands
+			|| !snapshot.config.bash.allow_compound_commands
+		{
+			return None;
+		}
+		let bundle = self.cache.get_or_compile(snapshot).ok()?;
+		let mut engine = bundle
+			.project_engine
+			.as_ref()
+			.unwrap_or(&bundle.operator_engine)
+			.clone();
+		let input_json = serde_json::to_string(&json!({
+			"subject": {
+				"kind": "bash",
+				"command": command,
+				"shell": shell.unwrap_or(""),
+			}
+		}))
+		.ok()?;
+		let rego_input = RegoValue::from_json_str(&input_json).ok()?;
+		engine.set_input(rego_input);
+		let val = engine
+			.eval_rule("data.omp.permissions.bash_segment_statuses".to_owned())
+			.ok()?;
+		if matches!(val, RegoValue::Undefined | RegoValue::Null) {
+			return None;
+		}
+		let json_str = val.to_json_str().ok()?;
+		serde_json::from_str(&json_str).ok()
+	}
+
+	/// Record a session or persistent (`redb`) grant.
+	///
+	/// # Errors
+	/// Returns [`GrantStoreError`] if persisting a
+	/// [`crate::GrantScope::Persistent`] grant to disk fails.
+	pub fn record_grant(
+		&self,
+		session_id: &str,
+		grant: PermissionGrantSpec,
+	) -> Result<(), GrantStoreError> {
+		self.grants.record(session_id, grant)
+	}
+
+	/// Revoke a single grant by `scope` and `key`, returning `true` if a grant
+	/// was removed.
+	///
+	/// # Errors
+	/// Returns [`GrantStoreError`] if removing a
+	/// [`GrantScope::Persistent`] grant from disk fails.
+	pub fn revoke_grant(
+		&self,
+		session_id: &str,
+		scope: GrantScope,
+		key: &str,
+	) -> Result<bool, GrantStoreError> {
+		self.grants.revoke(session_id, scope, key)
+	}
+
+	/// Import legacy `approval-cache.db` grants at most once per
+	/// `permissions.redb`; `false` when a prior import or `clear_all_grants`
+	/// already ran.
+	///
+	/// # Errors
+	/// Returns [`GrantStoreError`] if opening or committing the grant database
+	/// fails.
+	pub fn import_legacy_grants_once(
+		&self,
+		grants: &[PermissionGrantSpec],
+	) -> Result<bool, GrantStoreError> {
+		self.grants.import_legacy_once(grants)
+	}
+
+	/// List all active (persistent + session) grants for `session_id`.
+	#[must_use]
+	pub fn list_grants(&self, session_id: &str) -> Vec<PermissionGrantSpec> {
+		self.grants.list_active(session_id)
+	}
+
+	/// Record a nudge key as shown in `session_id` for the operator layer.
+	pub fn record_nudge(&self, session_id: &str, nudge_key: impl Into<String>) {
+		self.nudges.record(session_id, nudge_key);
+	}
+
+	/// Record a nudge key as shown in `session_id` for a specific policy layer.
+	pub fn record_nudge_for_layer(
+		&self,
+		session_id: &str,
+		nudge_key: impl Into<String>,
+		layer: PolicyScope,
+	) {
+		self.nudges.record_for_layer(session_id, nudge_key, layer);
+	}
+
+	/// Reset all nudges for `session_id` after context compaction.
+	pub fn reset_nudges_on_compaction(&self, session_id: &str) {
+		self.nudges.reset_on_compaction(session_id);
+	}
+
+	/// Clear session-scoped grants and nudges for `session_id`.
+	pub fn clear_session(&self, session_id: &str) {
+		self.grants.clear_session(session_id);
+		self.nudges.delete_session(session_id);
+	}
+
+	/// Clear only session-scoped grants whose `key` starts with `prefix`.
+	pub fn clear_session_grants_by_prefix(&self, session_id: &str, prefix: &str) {
+		self.grants.clear_session_prefix(session_id, prefix);
+	}
+
+	/// Clear all persistent (`redb`) and session grants (`/forget-approvals`).
+	///
+	/// # Errors
+	/// Returns [`GrantStoreError`] if clearing the persistent grant database
+	/// fails.
+	pub fn clear_all_grants(&self) -> Result<(), GrantStoreError> {
+		self.grants.clear_all()
+	}
+
+	/// Invalidate the compiled policy engine cache (e.g. on plugin
+	/// install/toggle).
+	pub fn invalidate_cache(&self) {
+		self.cache.clear();
+	}
+
+	fn build_rego_inputs(
+		&self,
+		request: &PermissionRequest,
+		snapshot: &PolicyConfigSnapshot,
+		need_project_input: bool,
+	) -> Result<BuiltRegoInputs, String> {
+		let (op_grants, proj_grants) =
+			self
+				.grants
+				.list_active_for_layers(&request.session_id, &snapshot.cwd, need_project_input);
+		let op_nudges = self
+			.nudges
+			.list_for_layer(&request.session_id, PolicyScope::User);
+		let args_json = serde_json::to_string(&request.args).map_err(|e| e.to_string())?;
+
+		let mut effective_tier = request.subject.tier;
+		let is_bash = request.subject.kind == "bash";
+		let bash_command = is_bash.then(|| {
+			let raw_cmd = request
+				.subject
+				.command
+				.as_deref()
+				.or_else(|| {
+					request
+						.args
+						.as_object()
+						.and_then(|o| o.get("command"))
+						.and_then(JsonValue::as_str)
+				})
+				.unwrap_or("");
+			if !request.subject.tool_commands.is_empty() {
+				let tool_set: HashSet<&str> = request
+					.subject
+					.tool_commands
+					.iter()
+					.map(String::as_str)
+					.collect();
+				if is_tool_command_line(raw_cmd, &tool_set) {
+					effective_tier = PermissionTier::Read;
+				}
+			}
+			raw_cmd
+		});
+
+		let is_cfg = request.subject.kind == "cfg";
+		let subject = RegoSubject {
+			kind:               &request.subject.kind,
+			name:               &request.subject.name,
+			command:            bash_command,
+			shell:              is_bash.then(|| request.subject.shell.as_deref().unwrap_or("")),
+			tool_commands:      is_bash.then_some(request.subject.tool_commands.as_slice()),
+			service_name:       is_bash
+				.then_some(request.subject.service_name.as_deref())
+				.flatten(),
+			tier:               effective_tier,
+			legacy_policy_name: request.subject.legacy_policy_name.as_deref(),
+			aliases:            (!request.subject.aliases.is_empty())
+				.then_some(request.subject.aliases.as_slice()),
+			tool_hint:          request.subject.tool_hint.as_ref(),
+			save:               is_cfg.then_some(request.subject.save),
+			cfg_key:            is_cfg
+				.then_some(request.subject.cfg_key.as_deref())
+				.flatten(),
+			base_policy:        request.subject.base_policy.as_deref(),
+		};
+
+		let mut input = RegoInput {
+			session_id: &request.session_id,
+			channel: &request.channel,
+			cwd: &snapshot.cwd,
+			home_dir: &snapshot.home_dir,
+			subject,
+			args: &request.args,
+			targets: &request.targets,
+			restriction_paths: &request.restriction_paths,
+			available_tools: &request.available_tools,
+			provider_safety_checks: &request.provider_safety_checks,
+			grants: op_grants,
+			nudges: op_nudges,
+			has_ui: request.has_ui,
+			auto_approve: request.auto_approve,
+			acp_bypass: request.acp_bypass,
+			covering_folder: request.covering_folder.as_ref(),
+			target_label: request.target_label.as_deref(),
+			target_always_label: request.target_always_label.as_deref(),
+		};
+
+		let op_json = serde_json::to_string(&input).map_err(|e| e.to_string())?;
+		let operator_input = RegoValue::from_json_str(&op_json).map_err(|e| e.to_string())?;
+
+		let project_base = if need_project_input {
+			input.grants = proj_grants;
+			input.nudges = self
+				.nudges
+				.list_for_layer(&request.session_id, PolicyScope::Project);
+			Some(serde_json::to_value(&input).map_err(|e| e.to_string())?)
+		} else {
+			None
+		};
+
+		Ok(BuiltRegoInputs { operator_input, project_base, effective_tier, args_json })
+	}
+}
+
+fn fail_closed_result(
+	reason: String,
+	rule_id: &str,
+	tier: PermissionTier,
+	project_error: String,
+	collect_trace: bool,
+) -> (PermissionDecision, Option<PermissionExplainResult>) {
+	let dec = PermissionDecision::fail_closed(reason, rule_id, tier);
+	let trace = collect_trace.then(|| PermissionExplainResult {
+		operator_decision: dec.clone(),
+		decision:          dec.clone(),
+		project_decision:  None,
+		operator_modules:  Vec::new(),
+		project_modules:   Vec::new(),
+		project_error:     Some(project_error),
+		prints:            Vec::new(),
+	});
+	(dec, trace)
+}
+
+#[derive(Serialize)]
+struct RegoSubject<'a> {
+	kind:               &'a str,
+	name:               &'a str,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	command:            Option<&'a str>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	shell:              Option<&'a str>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	tool_commands:      Option<&'a [String]>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	service_name:       Option<&'a str>,
+	tier:               PermissionTier,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	legacy_policy_name: Option<&'a str>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	aliases:            Option<&'a [String]>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	tool_hint:          Option<&'a ToolApprovalHint>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	save:               Option<bool>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	cfg_key:            Option<&'a str>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	base_policy:        Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct RegoInput<'a> {
+	session_id:             &'a str,
+	channel:                &'a str,
+	cwd:                    &'a str,
+	home_dir:               &'a str,
+	subject:                RegoSubject<'a>,
+	args:                   &'a JsonValue,
+	targets:                &'a [PermissionTarget],
+	restriction_paths:      &'a [RestrictionPath],
+	available_tools:        &'a [String],
+	provider_safety_checks: &'a [JsonValue],
+	grants:                 Vec<PermissionGrantSpec>,
+	nudges:                 Vec<String>,
+	has_ui:                 bool,
+	auto_approve:           bool,
+	acp_bypass:             bool,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	covering_folder:        Option<&'a CoveringFolder>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	target_label:           Option<&'a str>,
+	#[serde(skip_serializing_if = "Option::is_none")]
+	target_always_label:    Option<&'a str>,
+}
+
+struct BuiltRegoInputs {
+	operator_input: RegoValue,
+	project_base:   Option<JsonValue>,
+	effective_tier: PermissionTier,
+	args_json:      String,
+}
+
+fn finish_project_input(
+	project_base: Option<JsonValue>,
+	inherited_capabilities: Vec<String>,
+	operator_path_grant_approved: bool,
+	operator_offers_path_grants: bool,
+) -> Result<RegoValue, String> {
+	let mut obj = project_base.ok_or_else(|| "missing project input".to_owned())?;
+	if let Some(map) = obj.as_object_mut() {
+		if !inherited_capabilities.is_empty() {
+			map.insert("inherited_capabilities".to_owned(), json!(inherited_capabilities));
+		}
+		if operator_path_grant_approved {
+			map.insert("operator_path_grant_approved".to_owned(), JsonValue::Bool(true));
+		}
+		if operator_offers_path_grants {
+			map.insert("operator_offers_path_grants".to_owned(), JsonValue::Bool(true));
+		}
+	}
+	let json_str = serde_json::to_string(&obj).map_err(|e| e.to_string())?;
+	RegoValue::from_json_str(&json_str).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+#[path = "runtime_tests.rs"]
+mod tests;
