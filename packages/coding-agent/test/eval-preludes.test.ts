@@ -70,6 +70,16 @@ describe("eval prelude host invocation", () => {
 		expect(invoke).not.toHaveBeenCalled();
 	});
 
+	it("keeps a session tools.approval deny for an execute-time context without settings", async () => {
+		const { definition, invoke } = prelude();
+		const settings = Settings.isolated({ "tools.approval": { probe: "deny" } });
+		const session = { ...makeSession(() => [definition]), settings };
+		await expect(
+			invokeEvalPrelude("probe", {}, { session, toolCallId: "denied", context: {} as AgentToolContext }),
+		).rejects.toThrow(/blocked by user policy/);
+		expect(invoke).not.toHaveBeenCalled();
+	});
+
 	it("notes first use on the host before invoking a prelude, without changing its output", async () => {
 		const note = vi.fn();
 		let fail = true;
