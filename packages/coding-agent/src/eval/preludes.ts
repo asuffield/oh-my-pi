@@ -1,13 +1,17 @@
 import type { AgentToolContext, AgentToolResult, AgentToolUpdateCallback, ToolApproval } from "@oh-my-pi/pi-agent-core";
 import { untilAborted } from "@oh-my-pi/pi-utils";
+import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
 import type { ToolSession } from "../tools";
 import {
-	approvalRestrictions,
-	denyError,
-	requestApproval,
-	resolveApproval,
-	resolveApprovalFromContext,
-} from "../tools/approval";
+	approvalCacheKeyForPath,
+	createAiPermissionJudge,
+	executeTimeApprovalSettings,
+	PermissionDeniedError,
+	PermissionNudgeError,
+	permissionService,
+	requestPermissionPrompt,
+	resolveToolApprovalHint,
+} from "../permissions";
 
 /** Host context supplied when an eval prelude calls back out of its language VM. */
 export interface EvalPreludeContext {
@@ -152,26 +156,51 @@ async function approvePreludeInvocation(
 	context: EvalPreludeContext,
 ): Promise<void> {
 	context.signal?.throwIfAborted();
-	// Fourth execute-time site: same helper as wrapper/cursor/mcp so a missing
-	// context cannot silently yolo. Empty `context.context` fail-closes;
-	// omitting it inherits the live session settings (schema default yolo).
-	const settings = context.context?.settings ?? context.session.settings;
-	const { approvalMode: mode, userPolicies: policies } = resolveApprovalFromContext(
-		context.context ?? (settings ? { settings } : undefined),
+	// Same execute-time settings as the tool wrapper: an omitted `context.context` inherits the live session
+	// settings whole; one without settings keeps their restrictions and denies but asks in every mode.
+	const approvalOptions = executeTimeApprovalSettings(context.context, context.session.settings);
+	const settings = approvalOptions.settings;
+	const sessionId =
+		context.context?.sessionManager?.getSessionId?.() ?? context.session.getSessionId?.() ?? "__prelude__";
+	const { tier, hint } = resolveToolApprovalHint({ approval: definition.approval }, parameters, context.context);
+	const judge = context.session.getJudge
+		? createAiPermissionJudge(
+				() => context.session.getJudge?.("tool-interceptor", settings),
+				definition.name,
+				parameters ?? {},
+				{
+					timeoutMs: settings ? cfgJudgmentAttemptTimeoutMs.get(settings) : undefined,
+					warnScope: settings,
+				},
+			)
+		: undefined;
+	const decision = await permissionService.evaluate(
+		{
+			session_id: sessionId,
+			channel: "prelude",
+			subject: {
+				kind: "prelude",
+				name: definition.name,
+				tier,
+				...(hint ? { tool_hint: hint } : {}),
+			},
+			args: parameters ?? {},
+			targets: [],
+			restriction_paths: [{ path: approvalCacheKeyForPath(context.session.cwd), recursive: false }],
+			available_tools: context.context?.toolNames ?? [],
+			provider_safety_checks: [],
+			has_ui: Boolean(context.context?.ui) && context.context?.hasUI !== false,
+			auto_approve: context.context?.autoApprove === true,
+			acp_bypass: false,
+		},
+		{ ...approvalOptions, cwd: context.session.cwd, judge, signal: context.signal },
 	);
-	const subject: { name: string; approval?: ToolApproval } = { name: definition.name };
-	if (definition.approval !== undefined) subject.approval = definition.approval;
-	// A prelude names no path of its own, so a restricted folder matches it by the session's directory.
-	const resolved = resolveApproval(
-		subject,
-		parameters,
-		mode,
-		policies,
-		undefined,
-		approvalRestrictions(settings, context.session.cwd),
-	);
-	if (resolved.policy === "deny") throw denyError(resolved, definition.name);
-	if (resolved.policy !== "prompt") return;
+	if (decision.action === "approve") return;
+	if (decision.action === "deny") throw new PermissionDeniedError(decision, definition.name);
+	if (decision.action === "nudge") {
+		const nudgeKey = permissionService.recordDecisionNudge(sessionId, decision, definition.name, settings);
+		throw new PermissionNudgeError(decision, nudgeKey);
+	}
 
 	const ui = context.context?.ui;
 	if (!ui || context.context?.hasUI === false) {
@@ -180,11 +209,19 @@ async function approvePreludeInvocation(
 				`Set tools.approval.${definition.name}: allow or use an interactive UI to approve the call.`,
 		);
 	}
-	const answer = await untilAborted(context.signal, () =>
-		requestApproval(ui, subject, parameters, { reason: resolved.reason, signal: context.signal }),
+	const fallbackFull = decision.reason
+		? `Allow eval prelude: ${definition.name}\nReason: ${decision.reason}`
+		: `Allow eval prelude: ${definition.name}`;
+	const outcome = await untilAborted(context.signal, () =>
+		requestPermissionPrompt(ui, decision.prompt, {
+			full: fallbackFull,
+			compact: `Allow eval prelude: ${definition.name}`,
+			signal: context.signal,
+		}),
 	);
-	if (answer.kind !== "once" && answer.kind !== "option") {
-		throw new Error(`Eval prelude call denied by user: ${definition.name}`);
+	if (!outcome.approved) throw new Error(`Eval prelude call denied by user: ${definition.name}`);
+	if (outcome.grantsToRecord.length > 0) {
+		permissionService.recordGrants(sessionId, outcome.grantsToRecord, settings);
 	}
 }
 
