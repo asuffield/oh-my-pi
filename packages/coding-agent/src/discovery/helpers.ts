@@ -10,6 +10,7 @@ import {
 	getPluginsDir,
 	getProjectDir,
 	isEnoent,
+	isRecord,
 	logger,
 	normalizePathForComparison,
 	parseFrontmatter,
@@ -659,7 +660,7 @@ function samePath(left: string, right: string): boolean {
 /**
  * Return whether `child` is at or below `parent`.
  */
-function isWithin(parent: string, child: string): boolean {
+export function isWithin(parent: string, child: string): boolean {
 	const normalizedParent = path.resolve(parent);
 	const normalizedChild = path.resolve(child);
 	return (
@@ -1091,13 +1092,55 @@ async function projectConfigDir(root: string): Promise<string> {
  * `root` that is not the user config root qualifies.
  */
 async function legacyProjectConfigDir(root: string): Promise<string | undefined> {
+	const dir = legacyProjectConfigDirCandidate(root);
+	return dir && (await hasProjectInstallState(dir)) ? dir : undefined;
+}
+
+/** `<root>/<PI_CONFIG_DIR>` when it may be a legacy project config dir, ignoring install state. */
+function legacyProjectConfigDirCandidate(root: string): string | undefined {
 	const name = getConfigDirName();
 	if (name === SOURCE_PATHS.native.projectDir) return undefined;
 	const dir = path.join(root, name);
-	const relative = path.relative(root, dir);
-	if (!relative || relative.startsWith("..") || path.isAbsolute(relative)) return undefined;
+	if (normalizePathForComparison(dir) === normalizePathForComparison(root) || !isWithin(root, dir)) return undefined;
 	if (normalizePathForComparison(dir) === normalizePathForComparison(getBaseConfigRoot())) return undefined;
-	return (await hasProjectInstallState(dir)) ? dir : undefined;
+	return dir;
+}
+
+/** Ancestors of `cwd` that project discovery examines, nearest first, stopping before a discovery ceiling. */
+function projectDiscoveryAncestors(cwd: string): string[] {
+	const ceilings = getProjectDiscoveryCeilings();
+	const dirs: string[] = [];
+	let dir = path.resolve(cwd);
+	while (!ceilings.has(normalizePathForComparison(dir))) {
+		dirs.push(dir);
+		const parent = path.dirname(dir);
+		if (parent === dir) break;
+		dir = parent;
+	}
+	return dirs;
+}
+
+/** Config dirs project discovery may anchor on in `dir`: `.omp` and any legacy `PI_CONFIG_DIR` candidate. */
+function projectConfigDirCandidates(dir: string): string[] {
+	const current = path.join(dir, SOURCE_PATHS.native.projectDir);
+	const legacy = legacyProjectConfigDirCandidate(dir);
+	return legacy ? [current, legacy] : [current];
+}
+
+/**
+ * Every project plugin root {@link resolveActiveProjectRegistryPath} could select for `cwd` (a superset:
+ * install state and anchor precedence are not checked), excluding the user plugin root.
+ */
+export function projectPluginRootCandidates(cwd: string, home?: string): string[] {
+	const userRootKey = normalizePathForComparison(getPluginsDir(home));
+	const roots: string[] = [];
+	for (const dir of projectDiscoveryAncestors(cwd)) {
+		for (const configDir of projectConfigDirCandidates(dir)) {
+			const root = path.join(configDir, "plugins");
+			if (normalizePathForComparison(root) !== userRootKey) roots.push(root);
+		}
+	}
+	return roots;
 }
 
 /** Whether `configDir` holds a project plugin registry or skill manifest (`SKILLS_MANIFEST_FILE`). */
@@ -1157,6 +1200,118 @@ const pluginCacheInvalidators = new Set<() => void>();
 /** Register a process-global plugin cache invalidator called whenever plugin roots are cleared. */
 export function registerPluginCacheInvalidator(invalidator: () => void): void {
 	pluginCacheInvalidators.add(invalidator);
+}
+
+/**
+ * How an input is signed: `content` by identity, size and times; `existence` by presence and type only
+ * (project anchors such as `.git`, `.omp` and `<configDir>/agent` churn constantly); `link` by whether
+ * the path itself is a symlink, which decides if a lockfile-only package is eligible.
+ */
+type PluginDiscoveryInputKind = "content" | "existence" | "link";
+
+/** One filesystem input of plugin policy discovery and its signature when captured. */
+interface PluginDiscoveryInput {
+	readonly path: string;
+	readonly kind: PluginDiscoveryInputKind;
+	readonly signature: string;
+}
+
+/** Stat-backed fingerprint of the files `discoverPluginPolicies` reads for one cwd. */
+export interface PluginDiscoveryFingerprint {
+	readonly inputs: readonly PluginDiscoveryInput[];
+}
+
+const PLUGIN_ROOT_MANIFESTS = ["package.json", "omp-plugins.lock.json"] as const;
+
+function inputSignatureSync(filePath: string, kind: PluginDiscoveryInputKind): string {
+	try {
+		if (kind === "link") {
+			const stats = fs.lstatSync(filePath, { throwIfNoEntry: false });
+			if (!stats) return "missing";
+			return stats.isSymbolicLink() ? "symlink" : "other";
+		}
+		const stats = fs.statSync(filePath, { throwIfNoEntry: false });
+		if (!stats) return "missing";
+		if (kind === "existence") return stats.isDirectory() ? "dir" : "present";
+		return `${stats.ino}:${stats.size}:${stats.mtimeMs}:${stats.ctimeMs}`;
+	} catch (error) {
+		return `unreadable:${(error as NodeJS.ErrnoException).code ?? "unknown"}`;
+	}
+}
+
+/** Package names a plugin root enumerates: `package.json#dependencies` ∪ `omp-plugins.lock.json#plugins`. */
+function pluginRootNamesSync(root: string): Set<string> {
+	const names = new Set<string>();
+	for (const file of PLUGIN_ROOT_MANIFESTS) {
+		let content: string;
+		try {
+			content = fs.readFileSync(path.join(root, file), "utf8");
+		} catch {
+			// The manifest's own stat signature is recorded; discovery reports invalid input.
+			continue;
+		}
+		const data = tryParseJson<{ dependencies?: unknown; plugins?: unknown }>(content);
+		if (!data || typeof data !== "object") continue;
+		for (const record of [data.dependencies, data.plugins]) {
+			if (isRecord(record)) {
+				for (const name of Object.keys(record)) names.add(name);
+			}
+		}
+	}
+	return names;
+}
+
+/**
+ * Capture a synchronous fingerprint of every file plugin policy discovery reads for `cwd`: the user
+ * plugin root's manifest, lockfile and per-plugin `package.json` plus package-directory link status, the
+ * project overrides file, and each ancestor's project anchors and `.omp/plugins` root up to the discovery
+ * ceiling. Policy file contents are fingerprinted by the Rust policy cache. Capture BEFORE discovery so
+ * concurrent writes read stale.
+ */
+export function capturePluginDiscoveryFingerprint(cwd: string, home?: string): PluginDiscoveryFingerprint {
+	const inputs: PluginDiscoveryInput[] = [];
+	const add = (filePath: string, kind: PluginDiscoveryInputKind = "content"): void => {
+		inputs.push({ path: filePath, kind, signature: inputSignatureSync(filePath, kind) });
+	};
+	const userRoot = getPluginsDir(home);
+	const addRoot = (root: string, manifestFallbackRoot?: string): void => {
+		for (const file of PLUGIN_ROOT_MANIFESTS) add(path.join(root, file));
+		const names = pluginRootNamesSync(root);
+		for (const name of names) {
+			const packageDir = path.join(root, "node_modules", name);
+			// With a root `package.json`, a lockfile-only entry is eligible only while its directory is a symlink.
+			add(packageDir, "link");
+			add(path.join(packageDir, "package.json"));
+			// Project plugins scrub settings against the same-name user manifest.
+			if (manifestFallbackRoot) add(path.join(manifestFallbackRoot, "node_modules", name, "package.json"));
+		}
+	};
+	addRoot(userRoot);
+	// The path `getConfigDirPaths("plugin-overrides.json", { user: false, cwd })` yields (importing it cycles).
+	add(path.resolve(cwd, CONFIG_DIR_NAME, "plugin-overrides.json"));
+	const userRootKey = normalizePathForComparison(userRoot);
+	for (const dir of projectDiscoveryAncestors(cwd)) {
+		add(path.join(dir, ".git"), "existence");
+		for (const configDir of projectConfigDirCandidates(dir)) {
+			add(configDir, "existence");
+			// An `agent` child marks a foreign user layout, which never anchors above the git root.
+			add(path.join(configDir, "agent"), "existence");
+			// Legacy config dirs only anchor while they hold install state.
+			add(projectRegistryIn(configDir), "existence");
+			add(path.join(configDir, "skills.json"), "existence");
+			const root = path.join(configDir, "plugins");
+			if (normalizePathForComparison(root) !== userRootKey) addRoot(root, userRoot);
+		}
+	}
+	return { inputs };
+}
+
+/** Whether no input recorded in `fingerprint` changed on disk since it was captured. */
+export function isPluginDiscoveryFingerprintFresh(fingerprint: PluginDiscoveryFingerprint): boolean {
+	for (const input of fingerprint.inputs) {
+		if (inputSignatureSync(input.path, input.kind) !== input.signature) return false;
+	}
+	return true;
 }
 
 /** The registry files {@link listClaudePluginRoots} reads for `home` and `cwd`. */
@@ -1463,7 +1618,7 @@ export async function injectPluginDirRoots(home: string, dirs: string[], cwd?: s
 				if (contained.status !== "ok") continue;
 				try {
 					const manifest = await Bun.file(contained.realPath).json();
-					if (typeof manifest?.name === "string" && manifest.name) {
+					if (isRecord(manifest) && typeof manifest.name === "string" && manifest.name) {
 						pluginName = manifest.name;
 						break;
 					}
