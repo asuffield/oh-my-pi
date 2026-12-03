@@ -1,4 +1,4 @@
-import type { AgentToolContext, ToolCallContext } from "@oh-my-pi/pi-agent-core";
+import type { AgentToolContext, ToolCallContext, ToolTier } from "@oh-my-pi/pi-agent-core";
 import type { CustomToolContext } from "../extensibility/custom-tools/types";
 import type { ExtensionUIContext } from "../extensibility/extensions/types";
 import { trackUserWaits, type UserWaitTracker } from "../extensibility/extensions/user-wait";
@@ -14,6 +14,11 @@ declare module "@oh-my-pi/pi-agent-core" {
 		onApprovalPrompt?(): void;
 		/** Arguments an ACP client approved: tier and explicit prompts are skipped while the input stays equal. */
 		acpApprovedArgs?: unknown;
+		/**
+		 * What the ACP gate authorized, automatically or through the client's prompt: while the input equals
+		 * `args`, the inner gate never hands off a tier above `tier`.
+		 */
+		acpAuthorization?: { args: unknown; tier: ToolTier };
 		/** Reports the approval tier resolved after an extension rewrites a tool command's input, so dispatch metadata describes the input that ran. */
 		toolCommandTierResolved?(tier: "read" | "write" | "exec"): void;
 		/** Set only after an interactive prompt approves provider computer safety checks. */

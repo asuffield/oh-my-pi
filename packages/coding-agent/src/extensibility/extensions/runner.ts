@@ -39,6 +39,7 @@ import type { LocalProtocolOptions } from "../../internal-urls/local-protocol";
 import type { MemoryRuntimeContext } from "../../memory-backend";
 import type { ComposerShape } from "../../ui/styles/composer/shapes";
 import type { SendUserMessageOptions } from "../../session/agent-session";
+import { permissionService } from "../../permissions";
 import { MAIN_AGENT_ID } from "../../registry/agent-registry";
 import type { SessionManager } from "../../session/session-manager";
 import type { ApprovalRecordSink } from "../../session/tool-approval-records";
@@ -97,6 +98,7 @@ import type {
 	ExtensionUIDialogOptions,
 	ExtensionWidgetContent,
 	ExtensionWidgetOptions,
+	InlinePolicyDeclaration,
 	InputEvent,
 	InputEventResult,
 	CacheWarmingAction,
@@ -562,6 +564,7 @@ export async function emitSessionShutdownEvent(extensionRunner: ExtensionRunner 
 		return true;
 	} finally {
 		extensionRunner.disposeFileFallbacks();
+		extensionRunner.disposeInlinePolicies();
 		extensionRunner.clearManagedTimers();
 	}
 }
@@ -634,8 +637,6 @@ export class ExtensionRunner {
 	#ownedUi = new Map<string, ExtensionUIContext>();
 	#mode: ExtensionMode = "print";
 	#toolApprovalPreviewWaiter?: (toolCallId: string) => Promise<void>;
-	/** Grant keys (see `sessionApprovalScope`) approved "for this session", each prefixed by the session it covers. */
-	#sessionApprovals = new Set<string>();
 	#trackUserWait?: UserWaitTracker;
 	#errorListeners: Set<ExtensionErrorListener> = new Set();
 	#getModel: () => Model | undefined = () => undefined;
@@ -718,6 +719,21 @@ export class ExtensionRunner {
 	#shadowedTodoBackends = new Set<string>();
 	/** Notified after {@link setSuspendedExtensions} suspends or resumes any extension. */
 	#suspensionListeners = new Set<() => void>();
+	/**
+	 * Inline policy registrations this runner published, per extension. Tokens are runner-owned so
+	 * runners sharing preloaded Extension objects never republish or unregister each other's policies.
+	 * `workspaceCwd` is the session cwd a `project` entry was confined to when published.
+	 */
+	#inlinePolicyRegistrations = new Map<
+		Extension,
+		{
+			entries: Array<{ declaration: InlinePolicyDeclaration; token: symbol; workspaceCwd?: string }>;
+			listener: (declaration: InlinePolicyDeclaration) => void;
+		}
+	>();
+	/** Owner set by {@link rebindInlinePolicySession}; falls back to the session manager's id. */
+	#inlinePolicyOwner: string | undefined;
+	#inlinePoliciesDisposed = false;
 	/** Fail-open wrappers of transcript presenters, kept so their identity is stable. */
 	#guardedPresenters = new WeakMap<TranscriptPresenter, TranscriptPresenter>();
 	/** Main runner whose suspensions this runner's drawing follows; see {@link followSuspension}. */
@@ -945,6 +961,7 @@ export class ExtensionRunner {
 		this.#createAnnotations = createAnnotations;
 		this.#asyncJobs = asyncJobs;
 		this.runtime.getShortcutConflict = (shortcut, extensionPath) => this.getShortcutConflict(shortcut, extensionPath);
+		for (const extension of this.extensions) this.#publishInlinePolicies(extension);
 	}
 
 	/**
@@ -1217,15 +1234,6 @@ export class ExtensionRunner {
 		await this.#toolApprovalPreviewWaiter?.(toolCallId);
 	}
 
-	/** Whether the user approved `key` for the current session; a new or switched session starts with none. */
-	hasSessionApproval(key: string): boolean {
-		return this.#sessionApprovals.has(`${this.sessionId}\0${key}`);
-	}
-
-	grantSessionApproval(key: string): void {
-		this.#sessionApprovals.add(`${this.sessionId}\0${key}`);
-	}
-
 	getUIContext(): ExtensionUIContext {
 		return this.#uiContext;
 	}
@@ -1338,6 +1346,7 @@ export class ExtensionRunner {
 		if (added.length === 0) return;
 		this.extensions.push(...added);
 		this.#loadOrder?.push(...added);
+		for (const extension of added) this.#publishInlinePolicies(extension);
 		// Presenters their factories registered before they joined.
 		if (added.some(extension => extension.transcriptPresenters.length > 0)) {
 			notifyTranscriptPresentersChanged();
@@ -1412,9 +1421,10 @@ export class ExtensionRunner {
 			}
 		}
 		if (suspended.length > 0 || resumed.length > 0) {
+			for (const ext of suspended) this.#unpublishInlinePolicies(ext);
+			for (const ext of resumed) this.#publishInlinePolicies(ext);
 			const active = this.#loadOrder.filter(extension => !this.#suspendedExtensions.has(extension));
 			this.extensions.splice(0, this.extensions.length, ...active);
-			for (const listener of this.#suspensionListeners) listener();
 		}
 		return { suspended, resumed };
 	}
@@ -2254,6 +2264,84 @@ export class ExtensionRunner {
 	 */
 	disposeFileFallbacks(): void {
 		for (const dispose of this.#fileFallbackDisposers.splice(0)) dispose();
+	}
+
+	#currentInlinePolicyOwner(): string | undefined {
+		if (this.#inlinePolicyOwner) return this.#inlinePolicyOwner;
+		const id = this.sessionManager?.getSessionId?.();
+		return id && id.length > 0 ? id : undefined;
+	}
+
+	/** Register one declaration under a fresh token; `project` entries are confined to this session's current cwd. */
+	#registerInlinePolicy(declaration: InlinePolicyDeclaration): {
+		declaration: InlinePolicyDeclaration;
+		token: symbol;
+		workspaceCwd?: string;
+	} {
+		const token = Symbol(declaration.id);
+		const ownerSessionId = this.#currentInlinePolicyOwner();
+		const workspaceCwd = declaration.scope === "project" ? this.cwd : undefined;
+		permissionService.registerInlinePolicy({
+			...declaration,
+			...(workspaceCwd ? { workspaceCwd } : {}),
+			...(ownerSessionId ? { ownerSessionId } : {}),
+			token,
+		});
+		return { declaration, token, ...(workspaceCwd ? { workspaceCwd } : {}) };
+	}
+
+	/** Publish `ext`'s declared inline policies under fresh runner-owned tokens, following later declarations. */
+	#publishInlinePolicies(ext: Extension): void {
+		if (this.#inlinePoliciesDisposed || this.#inlinePolicyRegistrations.has(ext)) return;
+		const entries: Array<{ declaration: InlinePolicyDeclaration; token: symbol; workspaceCwd?: string }> = [];
+		const listener = (declaration: InlinePolicyDeclaration): void => {
+			entries.push(this.#registerInlinePolicy(declaration));
+		};
+		for (const declaration of ext.inlinePolicies ?? []) listener(declaration);
+		ext.inlinePolicyListeners ??= new Set();
+		ext.inlinePolicyListeners.add(listener);
+		this.#inlinePolicyRegistrations.set(ext, { entries, listener });
+	}
+
+	#unpublishInlinePolicies(ext: Extension): void {
+		const registration = this.#inlinePolicyRegistrations.get(ext);
+		if (!registration) return;
+		this.#inlinePolicyRegistrations.delete(ext);
+		ext.inlinePolicyListeners?.delete(registration.listener);
+		for (const { declaration, token } of registration.entries) {
+			permissionService.unregisterInlinePolicy(declaration.id, undefined, token);
+		}
+	}
+
+	/**
+	 * Re-confine published `project` inline policies to this session's current cwd. Called after a
+	 * cwd change (`/move`), so an extension that stays active keeps its policies in the new workspace.
+	 */
+	reconcileInlinePolicyWorkspace(): void {
+		const cwd = this.cwd;
+		for (const { entries } of this.#inlinePolicyRegistrations.values()) {
+			for (let i = 0; i < entries.length; i++) {
+				const entry = entries[i]!;
+				if (entry.workspaceCwd === undefined || entry.workspaceCwd === cwd) continue;
+				permissionService.unregisterInlinePolicy(entry.declaration.id, undefined, entry.token);
+				entries[i] = this.#registerInlinePolicy(entry.declaration);
+			}
+		}
+	}
+
+	/** Re-associate this runner's inline policy registrations with a new logical session ID after session rotation. */
+	rebindInlinePolicySession(sessionId?: string): void {
+		this.#inlinePolicyOwner = sessionId && sessionId.length > 0 ? sessionId : undefined;
+		const ownerSessionId = this.#currentInlinePolicyOwner();
+		for (const { entries } of this.#inlinePolicyRegistrations.values()) {
+			for (const { token } of entries) permissionService.setInlinePolicyOwner(token, ownerSessionId);
+		}
+	}
+
+	/** Unregister every inline policy this runner published and stop publishing; other runners' registrations stay. */
+	disposeInlinePolicies(): void {
+		this.#inlinePoliciesDisposed = true;
+		for (const ext of this.#inlinePolicyRegistrations.keys()) this.#unpublishInlinePolicies(ext);
 	}
 
 	/** Build the context for a command or shortcut, attributing widgets when it has an extension owner. */
