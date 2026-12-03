@@ -89,7 +89,7 @@ function recordingUi() {
 		select: async () => undefined,
 		approve: async (prompt: ApprovalPrompt) => {
 			prompts.push(prompt);
-			return "once" as const;
+			return { kind: "once" } as const;
 		},
 	};
 	return { ui, prompts };
@@ -225,7 +225,7 @@ describe("approval prompt formatting", () => {
 		const { ui, prompts } = recordingUi();
 		const write = tool("mcp__server__write", undefined, () => ["Path: /tmp/out", "Content:\nsecret\nbody"]);
 		const options = { reason: "Critical pattern", appendix: ["Provider safety checks:", "- check"] };
-		expect(await requestApproval(ui, write, {}, options)).toBe("once");
+		expect(await requestApproval(ui, write, {}, options)).toEqual({ kind: "once" });
 		expect(prompts[0]!.compact.split("\n")).toEqual([
 			"Allow tool: mcp__server__write",
 			"Origin: MCP server tool",

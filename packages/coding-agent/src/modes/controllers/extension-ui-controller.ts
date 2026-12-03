@@ -39,7 +39,7 @@ import { cfgExtensionAssistantTextRenderers } from "../../extensibility/settings
 import type { ComposerOwner, InteractiveModeContext, InteractiveSelectorDialogOptions } from "../../modes/types";
 import { normalizeCustomMessagePayload, USER_INTERRUPT_LABEL } from "../../session/messages";
 import { launchTerminal } from "../../subprocess/terminal-launch";
-import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../tools/approval";
+import { approvalAnswerForChoice, approvalChoiceLabels, approvalOnceLabel } from "../../permissions";
 import {
 	cardQuestion,
 	choiceValue,
@@ -563,7 +563,7 @@ export class ExtensionUiController {
 		prompt: ExtensionApprovalPrompt,
 		dialogOptions?: ExtensionUIDialogOptions,
 	): Promise<ExtensionApprovalAnswer> {
-		const sessionLabel = prompt.session;
+		const promptOptions = prompt.options ?? [];
 		const onceLabel = approvalOnceLabel(prompt);
 		const request: CollabUiRequestDraft = {
 			kind: "select",
@@ -574,7 +574,7 @@ export class ExtensionUiController {
 		const session = this.ctx.session;
 		const agent = session.agent;
 		const pendingSteering = agent.peekSteeringQueue();
-		if (this.#denyingSteering?.some(message => pendingSteering.includes(message))) return "deny";
+		if (this.#denyingSteering?.some(message => pendingSteering.includes(message))) return { kind: "deny" };
 		this.#denyingSteering = undefined;
 		const steered = new AbortController();
 		let steeringBaseline = session.getQueuedMessages().steering.length;
@@ -595,19 +595,17 @@ export class ExtensionUiController {
 			}
 		});
 		try {
+			let localAnswer: ExtensionApprovalAnswer | undefined;
 			const choice = await this.#raceCollabDialog(request, linkedSignal(dialogOptions?.signal, steered), signal =>
 				this.#presentDialog({ kind: "permission", msg: prompt.compact }, signal, settle => {
 					const composer = this.ctx.composer;
-					const grants = prompt.grants ?? [];
 					const answer = (choice: ApprovalChoice): void => {
-						if (choice.kind === "once") settle(onceLabel);
-						else if (choice.kind === "session") settle(sessionLabel);
-						else {
-							const grant = grants[choice.index];
-							settle(grant && (choice.remember ? grant.alwaysLabel : grant.label));
-						}
+						localAnswer =
+							choice.kind === "once"
+								? { kind: "once" }
+								: { kind: "option", id: choice.id, always: choice.remember };
+						settle(onceLabel);
 					};
-					// Keep focus on the dialog, but give edits, pastes and undo to the real composer field.
 					const field = composer.field;
 					const path = pathTo([composer.node], field);
 					const fieldContext = () =>
@@ -625,15 +623,18 @@ export class ExtensionUiController {
 								ApprovalDialog({
 									prompt: prompt.compact,
 									onApprove: answer,
-									onDeny: () => settle("Deny"),
+									onDeny: reason => {
+										localAnswer = reason === "timeout" ? { kind: "timeout" } : { kind: "deny" };
+										settle("Deny");
+									},
 									options: {
 										fullPrompt: prompt.full,
 										timeout: dialogOptions?.timeout,
 										onTimeout: dialogOptions?.onTimeout,
 										onTimeoutStart: dialogOptions?.onTimeoutStart,
 										onTimeoutReset: dialogOptions?.onTimeoutReset,
-										...(sessionLabel ? { session: { label: sessionLabel } } : {}),
-										...(grants.length > 0 ? { grants } : {}),
+										...(prompt.onceLabel ? { onceLabel: prompt.onceLabel } : {}),
+										...(promptOptions.length > 0 ? { options: promptOptions } : {}),
 										draft: {
 											hasDraft: () => composer.text().length > 0 || composer.pendingImages.length > 0,
 											handleInput: key => {
@@ -664,6 +665,7 @@ export class ExtensionUiController {
 					};
 				}),
 			);
+			if (localAnswer !== undefined) return localAnswer;
 			return approvalAnswerForChoice(prompt, choice);
 		} finally {
 			unsubscribe();

@@ -12,7 +12,7 @@ import { isEnoent, isFsError, logger, prompt, ptree, untilAborted } from "@oh-my
 import { findRepoRoot } from "../capability/fs";
 import lspDescription from "../prompts/tools/lsp.md" with { type: "text" };
 import type { ToolSession } from "../tools";
-import { truncateForPrompt } from "../tools/approval";
+import { truncateForPrompt } from "../permissions";
 import { formatPathRelativeToCwd, resolveToCwd } from "../tools/path-utils";
 import { replaceTabs } from "../utils/text-width";
 import { shortenPath } from "../utils/render-utils";
