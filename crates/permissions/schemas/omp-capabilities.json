@@ -1,0 +1,120 @@
+{
+  "builtins": [
+    {
+      "name": "omp.glob_star",
+      "description": "Anchored case-sensitive `*`-only glob match.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" }
+        ],
+        "result": { "type": "boolean" }
+      }
+    },
+    {
+      "name": "omp.pcre_match",
+      "description": "PCRE-compatible regex match (`pattern`, `flags`, `text`).",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" },
+          { "type": "string" }
+        ],
+        "result": { "type": "boolean" }
+      }
+    },
+    {
+      "name": "omp.path_within",
+      "description": "Separator-bounded canonical path containment (`root`, `candidate`).",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" }
+        ],
+        "result": { "type": "boolean" }
+      }
+    },
+    {
+      "name": "omp.parse_argv",
+      "description": "Policy-free POSIX/GNU getopt argv parser (`argv`, `start_index`, `opts`, `glob_indices`) returning `{flags, glob_option, next_index}`.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "array", "dynamic": { "type": "string" } },
+          { "type": "number" },
+          { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } },
+          { "type": "array", "dynamic": { "type": "number" } }
+        ],
+        "result": { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+      }
+    },
+    {
+      "name": "omp.unwrap_launcher",
+      "description": "Policy-free nested launcher unwrapper (`argv`, `glob_indices`, `launcher_specs`) returning `{rejected, offset}`.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "array", "dynamic": { "type": "string" } },
+          { "type": "array", "dynamic": { "type": "number" } },
+          { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+        ],
+        "result": { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+      }
+    },
+    {
+      "name": "omp.subcommand_index",
+      "description": "Strict fail-closed subcommand index scanner (`argv`, `start_index`, `zero_flags`, `value_flags`, `glob_indices`) returning the subcommand index or `null` on unknown global flags or glob-options.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "array", "dynamic": { "type": "string" } },
+          { "type": "number" },
+          { "type": "any" },
+          { "type": "any" },
+          { "type": "array", "dynamic": { "type": "number" } }
+        ],
+        "result": { "type": "any" }
+      }
+    },
+    {
+      "name": "omp.parse_bash",
+      "description": "Cached `omp-shell` AST and fallback shell parser (`command`, `shell`) returning `{valid, has_control_chars, has_comment, single, and_chain, restriction_segments, restriction_incomplete, extra_restriction_segments, fallback_restriction_segments, non_posix, non_posix_argv, non_posix_simple}`.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" }
+        ],
+        "result": { "type": "object", "dynamic": { "key": { "type": "string" }, "value": { "type": "any" } } }
+      }
+    },
+    {
+      "name": "omp.bash_interception_candidates",
+      "description": "Extracts `bashInterceptor` candidate command strings (`command`, `shell`, `tool_commands`), returning `[]` for tool-led command lines.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "string" },
+          { "type": "array", "dynamic": { "type": "string" } }
+        ],
+        "result": { "type": "array", "dynamic": { "type": "string" } }
+      }
+    },
+    {
+      "name": "omp.is_tool_command_line",
+      "description": "True when `command` is led exclusively by one of `tool_commands` with no redirections or expansions.",
+      "decl": {
+        "type": "function",
+        "args": [
+          { "type": "string" },
+          { "type": "array", "dynamic": { "type": "string" } }
+        ],
+        "result": { "type": "boolean" }
+      }
+    }
+  ]
+}
