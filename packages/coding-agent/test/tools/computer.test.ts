@@ -1,5 +1,6 @@
 import { afterAll, afterEach, describe, expect, it, vi } from "bun:test";
 import type { AgentToolContext, AgentToolResult } from "@oh-my-pi/pi-agent-core";
+import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { inspect } from "node:util";
@@ -2261,6 +2262,37 @@ describe("expanded computer APIs", () => {
 		const result = await host.run(code, 2_000, snapshot(), undefined, confirmationContext(confirm));
 		expect(result.returnValue).toEqual({ active: false, reason: "unanswered" });
 		expect(confirm).not.toHaveBeenCalled();
+		expect(native.acquireCount).toBe(0);
+	});
+
+	it("answers unanswered when a custom prompt times out on its own before the run's deadline", async () => {
+		// A policy prompt's `timeout_ms` can close the dialog while the run's deadline is still open.
+		const dir = fs.mkdtempSync(path.join(os.tmpdir(), "omp-computer-prompt-"));
+		cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+		const policy = path.join(dir, "computer.rego");
+		await Bun.write(
+			policy,
+			[
+				"package omp.permissions",
+				"import rego.v1",
+				'prompt contains {"rule_id": "test.computer_prompt", "reason": "Policy asks", "prompt": {"timeout_ms": 1000, "options": []}} if {',
+				'\tinput.subject.kind == "capability"',
+				'\tinput.subject.name == "computer.control"',
+				"}",
+			].join("\n"),
+		);
+		const native = new FakeNativeSession();
+		const session = toolSession({ "permissions.policies": [policy] });
+		const host = supervisor(() => liveWorker(native), { session });
+		const approve = vi.fn(async () => ({ kind: "timeout" }) as const);
+		const context = {
+			hasUI: true,
+			ui: { approve, confirm: async () => true },
+			settings: session.settings,
+		} as unknown as AgentToolContext;
+		const result = await host.run(acquire("Timed out"), 60_000, snapshot(), undefined, context);
+		expect(approve).toHaveBeenCalledTimes(1);
+		expect(result.returnValue).toEqual({ active: false, reason: "unanswered" });
 		expect(native.acquireCount).toBe(0);
 	});
 

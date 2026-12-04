@@ -11,8 +11,8 @@
  * under its tool name.
  */
 import { ToolError } from "../tools/tool-errors";
-import { bashInterception } from "../tools/bash-interceptor";
-import { extractLeadingCdTarget } from "../tools/shell-tokenize";
+import { cfgJudgmentAttemptTimeoutMs } from "../config/model-settings";
+import { buildBashRestrictionPaths, createAiPermissionJudge, permissionService } from "../permissions";
 import { isRecord } from "@oh-my-pi/pi-utils";
 import { shellChangeSnapshots } from "../commit/selective/journal";
 import { executeBash, sessionShellEnv } from "../exec/bash-executor";
@@ -68,18 +68,54 @@ export async function runEvalShell(args: unknown, options: EvalShellBridgeOption
 	let truncated = false;
 	const names = toolCommandNames(session);
 	const toolContext = session.getToolContext?.();
-	// Same redirect-to-dedicated-tool guidance the bash tool gives; surfaces as a ShellError.
-	const interception = bashInterception(
-		session.settings,
-		command,
-		extractLeadingCdTarget(command)?.rest ?? command,
-		undefined,
-		toolContext?.toolNames ?? [],
-		new Set(names),
+	// Evaluate bash policy via PermissionService (catches bashInterceptor, bash.patterns deny, restricted folders, and custom Rego deny/nudge).
+	const judge = session.getJudge
+		? createAiPermissionJudge(
+				() => session.getJudge?.("tool-interceptor", session.settings),
+				"bash",
+				{ command },
+				{
+					timeoutMs: cfgJudgmentAttemptTimeoutMs.get(session.settings),
+					warnScope: session.settings,
+				},
+			)
+		: undefined;
+	const decision = await permissionService.evaluate(
+		{
+			session_id: sessionId ?? "__eval_shell__",
+			channel: "prelude",
+			subject: {
+				kind: "bash",
+				name: "bash",
+				tier: "exec",
+				command,
+				shell: session.settings.getShellConfig().shell,
+				tool_commands: names,
+			},
+			args: { command },
+			targets: [],
+			restriction_paths: buildBashRestrictionPaths(session.cwd, command),
+			available_tools: toolContext?.toolNames ?? [],
+			provider_safety_checks: [],
+			has_ui: false,
+			auto_approve: toolContext?.autoApprove === true,
+			acp_bypass: false,
+		},
+		{ settings: session.settings, cwd: session.cwd, judge, signal },
 	);
-	if (interception) {
-		options.emitStatus?.({ op: "run", cmd: command, code: 1, output: interception, hasError: true });
-		return { output: interception, exitCode: 1 };
+	if (decision.action !== "approve") {
+		if (decision.action === "nudge") {
+			permissionService.recordDecisionNudge(sessionId ?? "__eval_shell__", decision, "bash", session.settings);
+		}
+		const detail =
+			decision.action === "nudge"
+				? (decision.directions ?? decision.reason ?? "Command nudged")
+				: decision.action === "prompt"
+					? (decision.reason ?? "Command requires approval but eval sh() cannot prompt")
+					: (decision.reason ?? decision.directions ?? "Command blocked");
+		const message = `Blocked: ${detail}`;
+		options.emitStatus?.({ op: "run", cmd: command, code: 1, output: message, hasError: true });
+		return { output: message, exitCode: 1 };
 	}
 	const commands =
 		names.length === 0
