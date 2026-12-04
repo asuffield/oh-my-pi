@@ -545,10 +545,15 @@ export class ExtensionToolWrapper<TParameters extends TSchema = TSchema, TDetail
 						signal,
 					}),
 				);
-				approved = answer !== "deny";
-				if (answer === "session" && sessionScope) this.runner.grantSessionApproval(sessionScope.key);
-				if (typeof answer === "object" && approvalGrants) {
-					recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, answer);
+				approved = answer.kind === "once" || answer.kind === "option";
+				if (answer.kind === "option" && answer.id === "session" && sessionScope) {
+					this.runner.grantSessionApproval(sessionScope.key);
+				}
+				if (answer.kind === "option" && (answer.id === "folder" || answer.id === "target") && approvalGrants) {
+					recordApprovalGrant(this.tool, resolvedArgs, approvalGrants, resolved.tier, {
+						grant: answer.id,
+						always: answer.always,
+					});
 				}
 			} catch (err) {
 				await emitApprovalResolved(false, err instanceof Error ? err.message : "approval aborted");

@@ -11,7 +11,7 @@ import { isServiceTierOpenAISettingValue, SERVICE_TIER_OPENAI_VALUES } from "../
 import { parseMaxFps } from "../config/frame-rate";
 import { parseMotionMode } from "../config/motion-presets";
 import { parseSpinnerInterval } from "../config/spinner-interval";
-import type { ApprovalMode } from "../tools/approval";
+import type { ApprovalMode } from "../permissions";
 import type { ConfiguredThinkingLevel } from "../utils/render-utils";
 import type { Args, Mode } from "./args";
 import { PREPAINT_MODES, parsePrepaintMode } from "./prepaint";
@@ -69,6 +69,7 @@ const LIST_FIELDS = {
 	"-e": "extensions",
 	"--trusted-extension": "trustedExtensions",
 	"--plugin-dir": "pluginDirs",
+	"--policy": "policies",
 } as const;
 
 /** Value-less launch flags and the `Args` field each sets. */
@@ -167,7 +168,7 @@ function oneOf<K extends "mode" | "approvalMode">(field: K, values: readonly Non
 }
 
 const MODES: readonly Mode[] = ["text", "json", "rpc", "rpc-ui", "acp"];
-// Mirrors `APPROVAL_MODES` in ../tools/approval, which reaches pi-utils at runtime.
+// Mirrors `ApprovalMode` in ../permissions/types.
 const APPROVAL_MODES: readonly ApprovalMode[] = ["always-ask", "always-ask-cached", "write", "yolo"];
 
 const MAX_TIME_DURATION_RE = /^(\d+(?:\.\d+)?)([smh])$/;
