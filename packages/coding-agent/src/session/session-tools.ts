@@ -43,18 +43,16 @@ import evalPreludeGuidePrompt from "../prompts/tools/eval-prelude-first-call.md"
 import { type BuildSystemPromptResult, toolReadsSkillUris } from "../system-prompt";
 import { isMCPToolName, normalizeToolNames, presentationOrder } from "../tools/builtin-names";
 import {
-	approvalRestrictions,
-	denyError,
-	resolveApproval,
-	resolveApprovalFromContext,
-	restrictedFolderReason,
-} from "../tools/approval";
-import { getApprovalGrants } from "../tools/approval-cache";
+	buildToolPermissionRequest,
+	createAiPermissionJudge,
+	PermissionDeniedError,
+	PermissionNudgeError,
+	permissionService,
+} from "../permissions";
 import { wrapToolWithMetaNotice } from "../tools/output-meta";
 import { isFilesystemSourcePath } from "../tools/path-utils";
 import { supportsExternalThinking } from "../tools/think";
 import { ToolAbortError, ToolError } from "../tools/tool-errors";
-import { checkToolInterception, formatInterceptionDenyReason } from "../tools/tool-interceptor";
 import {
 	isMountableAsToolCommand,
 	listToolCommands,
@@ -70,7 +68,6 @@ import {
 	extractPermissionLocations,
 	getPermissionIntent,
 	PERMISSION_OPTIONS,
-	PERMISSION_OPTIONS_BY_ID,
 	PERMISSION_REQUIRED_TOOLS,
 } from "./acp-permission-gate";
 import type { ClientBridge, ClientBridgePermissionOutcome } from "./client-bridge";
@@ -90,9 +87,6 @@ import {
 } from "./settings";
 import { cfgStartupQuiet } from "../modes/settings";
 import {
-	cfgToolInterceptorEnabled,
-	cfgToolInterceptorRules,
-	cfgToolsApproval,
 	cfgToolsApprovalMode,
 	cfgToolsCommandDocs,
 	cfgToolsCommandInline,
@@ -611,6 +605,7 @@ export class SessionTools {
 	 */
 	#promptSurface: PromptSurface;
 	#acpPermissionDecisions = new Map<string, "allow_always" | "reject_always">();
+	#acpClearAllGeneration = permissionService.clearAllGeneration;
 
 	constructor(host: SessionToolsHost, options: SessionToolsOptions) {
 		this.#host = host;
@@ -1311,15 +1306,10 @@ export class SessionTools {
 	#wrapToolForAcpPermission<T extends AgentTool>(tool: T): T {
 		const bridge = this.#host.clientBridge();
 		// Match the capability+method gating pattern used by read/write/bash.
+		// Always install the proxy when the ACP bridge supports permissions so dynamic
+		// ACP-channel policies installed after wrap time (on any tool, even under yolo)
+		// are evaluated at execution time rather than permanently bypassed.
 		if (!bridge?.capabilities.requestPermission || !bridge.requestPermission) return tool;
-		if (PERMISSION_REQUIRED_TOOLS[tool.name] !== true) return tool;
-		// Default-config ACP sessions still ask for executable calls even though
-		// the schema defaults to yolo; explicit yolo is an intentional opt-in.
-		if (tool.name !== "bash" && this.#isExplicitAutoApproveMode()) {
-			const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.#host.settings);
-			const toolPolicy = userPolicies[tool.name];
-			if (!toolPolicy || toolPolicy === "allow") return tool;
-		}
 		return new Proxy(tool, {
 			get: (target, prop) => {
 				if (prop !== "execute") return target[prop as keyof T];
@@ -1330,40 +1320,130 @@ export class SessionTools {
 					onUpdate: never,
 					ctx: AgentToolContext | undefined,
 				) => {
-					const restrictions = approvalRestrictions(this.#host.settings, this.#host.sessionManager.getCwd());
-					// A restricted call is approved per call: a remembered ACP answer never covers it.
-					let cacheable = restrictedFolderReason(target, args, restrictions) === undefined;
+					const cwd = this.#host.sessionManager.getCwd();
+					const sessionId = this.#host.sessionManager.getSessionId();
 					const explicitAutoApprove = this.#isExplicitAutoApproveMode();
-					const { approvalMode, userPolicies } = resolveApprovalFromContext({
-						autoApprove: this.#autoApprove,
-						settings: this.#host.settings,
+					const toolAliases = target.customWireName ? [target.customWireName] : undefined;
+					const req = buildToolPermissionRequest({
+						sessionId,
+						channel: "acp",
+						tool: target,
+						args: isRecord(args) ? { ...args } : args,
+						cwd,
+						availableTools: ctx?.toolNames ?? this.getActiveToolNames(),
+						hasUI: true,
+						autoApprove: this.#autoApprove === true || explicitAutoApprove,
+						context: ctx,
+						aliases: toolAliases,
+						shell: target.name === "bash" ? this.#host.settings.getShellConfig().shell : undefined,
+						toolCommands:
+							target.name === "bash"
+								? (target as { approvalToolCommands?: () => string[] }).approvalToolCommands?.()
+								: undefined,
 					});
-					const mode = approvalMode === "yolo" && !explicitAutoApprove ? "always-ask" : approvalMode;
-					const acpResolved = resolveApproval(
-						target,
-						isRecord(args) ? { ...args } : args,
-						mode,
-						userPolicies,
-						getApprovalGrants(this.#host.settings.getAgentDir(), this.#host.sessionManager.getSessionId()),
-						restrictions,
-						ctx,
+					const judge = createAiPermissionJudge(
+						() => this.#host.extensionRunner()?.getJudge("tool-interceptor", this.#host.settings),
+						target.name,
+						args,
+						{
+							timeoutMs: cfgJudgmentAttemptTimeoutMs.get(this.#host.settings),
+							warnScope: this.#host.settings,
+						},
 					);
-					if (acpResolved.policy === "deny") throw denyError(acpResolved, target.name);
-					if (target.name === "bash") {
-						if (acpResolved.policy === "allow") {
-							return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
-						}
-						// A prompt forced by a critical command or an explicit pattern
-						// remains per-call, even after the client selects Always allow.
-						cacheable = !acpResolved.override;
+					if (signal?.aborted) {
+						throw new ToolAbortError("Permission request cancelled");
 					}
-					const permissionIntent = getPermissionIntent(target.name, args);
+					let acpDecision;
+					try {
+						acpDecision = await untilAborted(signal, () =>
+							permissionService.evaluate(req, {
+								settings: this.#host.settings,
+								cwd,
+								judge,
+								signal,
+							}),
+						);
+					} catch (error) {
+						if (signal?.aborted) throw new ToolAbortError("Permission request cancelled");
+						throw error;
+					}
+					if (acpDecision.action === "deny") throw new PermissionDeniedError(acpDecision, target.name);
+					if (acpDecision.action === "nudge") {
+						const nudgeKey = permissionService.recordDecisionNudge(
+							sessionId,
+							acpDecision,
+							target.name,
+							this.#host.settings,
+						);
+						throw new PermissionNudgeError(acpDecision, nudgeKey);
+					}
+					if (this.#acpClearAllGeneration !== permissionService.clearAllGeneration) {
+						this.#acpPermissionDecisions.clear();
+						this.#acpClearAllGeneration = permissionService.clearAllGeneration;
+					}
+					// Uncacheable, restricted, or override-prompted calls are approved per call:
+					// a remembered ACP answer never covers them. Prompts require explicit `cacheable: true`.
+					const cacheable =
+						acpDecision.source !== "restriction" &&
+						!acpDecision.override &&
+						(acpDecision.action === "approve" || acpDecision.prompt?.cacheable === true);
+					// Every approved path, automatic or prompted, binds the tier this gate authorized to the exact
+					// arguments it authorized (inner handlers may mutate `args` in place); only the client's answer
+					// also stands in for the inner gate's prompts. A context-less call gets one carrying the
+					// settings this gate evaluated.
+					const acpAuthorization = {
+						args: structuredCloneJSON(args),
+						tier: acpDecision.tier ?? req.subject.tier,
+					};
+					const authorizedCtx = (clientApproved: boolean): AgentToolContext => ({
+						...(ctx ?? this.#getCustomToolContext()),
+						acpAuthorization,
+						...(clientApproved ? { acpApprovedArgs: acpAuthorization.args } : {}),
+					});
+					if (acpDecision.action === "approve") {
+						return await target.execute(toolCallId, args as never, signal, onUpdate, authorizedCtx(false));
+					}
+					const policyGrantOptions = (acpDecision.prompt?.options ?? []).filter(opt =>
+						Boolean(opt.always_grants?.length || opt.grants?.length),
+					);
+					// Only expose `allow_always` when either:
+					// (a) the runtime marks the prompt tool-wide reusable (built-in mode / tools.approval
+					//     prompts only; any tightening contributor clears it) on a permission-gated tool, or
+					// (b) a custom policy prompt offers a single unambiguous grant option whose exact
+					//     grants can be recorded into the Rust runtime (never widening to tool-wide cache).
+					const canRememberToolWide =
+						acpDecision.prompt?.tool_wide_reusable === true &&
+						cacheable &&
+						PERMISSION_REQUIRED_TOOLS[target.name] === true;
+					const policyAlwaysOption =
+						!canRememberToolWide && cacheable && policyGrantOptions.length === 1
+							? policyGrantOptions[0]
+							: undefined;
+					const acpOptions = canRememberToolWide
+						? PERMISSION_OPTIONS
+						: policyAlwaysOption
+							? PERMISSION_OPTIONS.filter(
+									opt =>
+										opt.kind === "allow_once" || opt.kind === "allow_always" || opt.kind === "reject_once",
+								)
+							: PERMISSION_OPTIONS.filter(opt => opt.kind === "allow_once" || opt.kind === "reject_once");
+					const permissionIntent =
+						(PERMISSION_REQUIRED_TOOLS[target.name] === true
+							? getPermissionIntent(target.name, args)
+							: undefined) ??
+						(acpDecision.action === "prompt" && acpDecision.source !== "mode"
+							? {
+									title: acpDecision.reason
+										? `Allow ${target.name}: ${acpDecision.reason}`
+										: `Allow ${target.name}`,
+									kind: "other" as const,
+									cacheKey: `policy:${target.name}`,
+									paths: [] as string[],
+								}
+							: null);
 					if (!permissionIntent) {
 						return await target.execute(toolCallId, args as never, signal, onUpdate, ctx as never);
 					}
-					// Preserve the exact arguments authorized by a selected or
-					// persisted ACP grant; inner handlers may mutate `args` in place.
-					const approvedCtx = (ctx ? { ...ctx, acpApprovedArgs: structuredCloneJSON(args) } : ctx) as never;
 					const command =
 						target.name === "bash" && args && typeof args === "object" && !Array.isArray(args)
 							? stringProperty(args, "command")
@@ -1371,51 +1451,25 @@ export class SessionTools {
 					const commandContent = command
 						? [{ type: "content" as const, content: { type: "text" as const, text: `$ ${command}` } }]
 						: undefined;
-					// Short-circuit on persisted decisions.
-					const persisted = cacheable ? this.#acpPermissionDecisions.get(permissionIntent.cacheKey) : undefined;
+					// Short-circuit on persisted decisions ONLY for built-in default mode prompts;
+					// policy-issued grants are evaluated by the Rust runtime directly.
+					const persisted = canRememberToolWide
+						? this.#acpPermissionDecisions.get(permissionIntent.cacheKey)
+						: undefined;
 					if (persisted === "reject_always") {
 						throw new ToolError(`Tool call rejected by user (preference)`);
 					}
 					if (signal?.aborted) {
 						throw new ToolAbortError("Permission request cancelled");
 					}
-					if (cfgToolInterceptorEnabled.get(this.#host.settings)) {
-						const aliases = [acpResolved.policyKey, target.customWireName].filter(
-							(alias): alias is string => typeof alias === "string" && alias.length > 0 && alias !== target.name,
-						);
-						const interception = await untilAborted(signal, () =>
-							checkToolInterception(target.name, args, {
-								availableTools: ctx?.toolNames ?? this.getActiveToolNames(),
-								toolAliases: aliases,
-								policy: persisted === "allow_always" ? "allow" : "prompt",
-								rules: cfgToolInterceptorRules.get(this.#host.settings),
-								judge: () => this.#host.extensionRunner()?.getJudge("tool-interceptor", this.#host.settings),
-								timeoutMs: cfgJudgmentAttemptTimeoutMs.get(this.#host.settings),
-								warnScope: this.#host.settings,
-								signal,
-							}),
-						);
-						if (interception.block) {
-							throw denyError(
-								{
-									policy: "deny",
-									tier: acpResolved.tier,
-									override: true,
-									source: "tool",
-									reason: formatInterceptionDenyReason(interception),
-									...(acpResolved.policyKey ? { policyKey: acpResolved.policyKey } : {}),
-								},
-								target.name,
-							);
-						}
-					}
 					if (persisted === "allow_always") {
-						return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
+						return await target.execute(toolCallId, args as never, signal, onUpdate, authorizedCtx(true));
 					}
 					type PermissionRaceResult =
 						| { kind: "permission"; outcome: ClientBridgePermissionOutcome }
 						| { kind: "aborted" }
-						| { kind: "steered" };
+						| { kind: "steered" }
+						| { kind: "timed_out" };
 					const { promise: abortPromise, resolve: resolveAbort } = Promise.withResolvers<PermissionRaceResult>();
 					const onAbort = () => resolveAbort({ kind: "aborted" });
 					signal?.addEventListener("abort", onAbort, { once: true });
@@ -1507,6 +1561,25 @@ export class SessionTools {
 					} else {
 						arrivalSignal.addEventListener("abort", onArrival);
 					}
+					const promptTimeoutMs =
+						acpDecision.prompt?.timeout_ms && acpDecision.prompt.timeout_ms > 0
+							? acpDecision.prompt.timeout_ms
+							: undefined;
+					const { promise: timeoutPromise, resolve: resolveTimeout } = Promise.withResolvers<PermissionRaceResult>();
+					let timeoutTimer: Timer | undefined;
+					const wireCancel = new AbortController();
+					const onUserSteerCancel = () => wireCancel.abort();
+					if (userSteering.signal.aborted) {
+						wireCancel.abort();
+					} else {
+						userSteering.signal.addEventListener("abort", onUserSteerCancel, { once: true });
+					}
+					if (promptTimeoutMs !== undefined) {
+						timeoutTimer = setTimeout(() => {
+							wireCancel.abort();
+							resolveTimeout({ kind: "timed_out" });
+						}, promptTimeoutMs);
+					}
 					let raced: PermissionRaceResult;
 					try {
 						raced = await this.#host.waitForUser(() => {
@@ -1525,19 +1598,23 @@ export class SessionTools {
 										permissionIntent.paths,
 									),
 								},
-								PERMISSION_OPTIONS,
+								acpOptions,
 								signal,
 								// The bridge cancels its pending wire dialog when the
-								// steer wins; the gate's own race above classifies the
-								// outcome either way. The derived signal keeps the wire
-								// cancel on user steering only — an agent-authored or
-								// IRC steer that aborted the loop signal leaves the
-								// client's dialog open.
-								userSteering.signal,
+								// steer or policy timeout wins; the gate's own race above
+								// classifies the outcome either way. The derived signal keeps
+								// the wire cancel on user steering / timeout only — an
+								// agent-authored or IRC steer that aborted the loop signal
+								// leaves the client's dialog open.
+								wireCancel.signal,
 							).then(outcome => ({ kind: "permission" as const, outcome }));
-							return Promise.race([permissionPromise, abortPromise, steerPromise]);
+							const racers: Promise<PermissionRaceResult>[] = [permissionPromise, abortPromise, steerPromise];
+							if (promptTimeoutMs !== undefined) racers.push(timeoutPromise);
+							return Promise.race(racers);
 						});
 					} finally {
+						clearTimeout(timeoutTimer);
+						userSteering.signal.removeEventListener("abort", onUserSteerCancel);
 						signal?.removeEventListener("abort", onAbort);
 						steeringSignal.removeEventListener("abort", onLoopSteer);
 						arrivalSignal.removeEventListener("abort", onArrival);
@@ -1545,6 +1622,9 @@ export class SessionTools {
 						// read. Idempotent when a supersede's drain already
 						// released it.
 						this.#host.steeringArrivalRelease(arrivalParkSeq);
+					}
+					if (raced.kind === "timed_out") {
+						throw new ToolAbortError("Permission request timed out");
 					}
 					if (raced.kind === "steered") {
 						throw new ToolAbortError("Permission request superseded by user steering");
@@ -1556,29 +1636,37 @@ export class SessionTools {
 					if (outcome.outcome === "cancelled") {
 						throw new ToolAbortError("Permission request cancelled");
 					}
-					const selectedOption = PERMISSION_OPTIONS_BY_ID.get(outcome.optionId);
+					// Only the options sent with this request are valid answers.
+					const selectedOption = acpOptions.find(opt => opt.optionId === outcome.optionId);
 					if (!selectedOption) {
 						throw new ToolError(`Tool permission response used unknown option ID: ${outcome.optionId}`);
 					}
-					if (cacheable && selectedOption.kind === "allow_always") {
+					if (canRememberToolWide && selectedOption.kind === "allow_always") {
 						this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "allow_always");
-					} else if (cacheable && selectedOption.kind === "reject_always") {
+					} else if (canRememberToolWide && selectedOption.kind === "reject_always") {
 						this.#acpPermissionDecisions.set(permissionIntent.cacheKey, "reject_always");
+					} else if (policyAlwaysOption && selectedOption.kind === "allow_always") {
+						const grantsToRecord = policyAlwaysOption.always_grants?.length
+							? policyAlwaysOption.always_grants
+							: (policyAlwaysOption.grants ?? []);
+						if (grantsToRecord.length > 0) {
+							permissionService.recordGrants(sessionId, grantsToRecord, this.#host.settings);
+						}
 					}
 					if (selectedOption.kind === "reject_once" || selectedOption.kind === "reject_always") {
 						throw new ToolError(`Tool call rejected by user (${target.name})`);
 					}
-					return await target.execute(toolCallId, args as never, signal, onUpdate, approvedCtx);
+					return await target.execute(toolCallId, args as never, signal, onUpdate, authorizedCtx(true));
 				};
 			},
 		}) as T;
 	}
 
 	#isExplicitAutoApproveMode(): boolean {
+		const authority = this.#host.settings.grantAuthority();
 		return (
 			this.#autoApprove ||
-			(cfgToolsApprovalMode.isConfigured(this.#host.settings) &&
-				cfgToolsApprovalMode.get(this.#host.settings) === "yolo")
+			(cfgToolsApprovalMode.isConfigured(authority) && cfgToolsApprovalMode.get(authority) === "yolo")
 		);
 	}
 
