@@ -49,6 +49,7 @@ omp-diff.workspace = true
 omp-edit.workspace = true
 omp-xfs.workspace = true
 omp-iso.workspace = true
+omp-permissions.workspace = true
 omp-predict.workspace = true
 omp-shell.workspace = true
 omp-vfs.workspace = true
@@ -59,6 +60,7 @@ png.workspace = true
 prost.workspace = true
 rayon.workspace = true
 regex.workspace = true
+fancy-regex.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["raw_value"] }
 smallvec.workspace = true
@@ -108,7 +110,6 @@ uiautomation = "=0.25.3"
 winreg.workspace = true
 
 [dev-dependencies]
-fancy-regex.workspace = true # utok scanner differential oracle
 shlex.workspace = true
 tempfile.workspace = true
 tiktoken-rs.workspace = true # utok openai differential oracle
