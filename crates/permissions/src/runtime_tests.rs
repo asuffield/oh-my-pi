@@ -2164,3 +2164,452 @@ bash_command_capabilities contains [cmd.index, "mycli.saw_literal"] if {
 		PermissionAction::Deny,
 	);
 }
+
+#[test]
+fn builtin_bash_capabilities_classify_positive_secret_and_destructive_commands() {
+	let dir = tempfile::tempdir().unwrap();
+	let agent_dir = dir.path().join("agent");
+	let cwd = dir.path().join("repo");
+	fs::create_dir_all(&agent_dir).unwrap();
+	fs::create_dir_all(&cwd).unwrap();
+
+	let rt = PermissionRuntime::new(&agent_dir);
+	let mut snap = base_snapshot(&agent_dir, &cwd);
+	snap.authority.approval_mode = "always-ask".into();
+	snap.config.approval_mode = "always-ask".into();
+
+	// 1. Default behavior is unchanged: with no configured capabilities,
+	//    everything still prompts.
+	for cmd in ["git status", "ls -la", "cargo test", "kubectl get pods"] {
+		let d = rt.evaluate(&bash_request("s-cap-default", cmd), &snap);
+		assert_eq!(d.action, PermissionAction::Prompt, "unconfigured `{cmd}` should prompt: {d:?}");
+	}
+
+	// 2. Opt in to safe read/write/check capabilities as approve,
+	//    destructive/delete/secrets as deny.
+	let cap_map: std::collections::BTreeMap<String, serde_json::Value> =
+		serde_json::from_value(json!({
+			"fs.read": "approve",
+			"fs.write": "approve",
+			"fs.delete": "deny",
+			"shell.read": "approve",
+			"net.dns": "approve",
+			"git.read": "approve",
+			"git.write": "approve",
+			"git.push": "prompt",
+			"git.destructive": "deny",
+			"gh.read": "approve",
+			"gh.write": "approve",
+			"gh.secrets": "deny",
+			"glab.read": "approve",
+			"glab.write": "approve",
+			"glab.secrets": "deny",
+			"go.check": "approve",
+			"rust.check": "approve",
+			"js.check": "approve",
+			"js.secrets": "deny",
+			"python.check": "approve",
+			"docker.read": "approve",
+			"k8s.read": "approve",
+			"k8s.secrets": "deny",
+			"brew.read": "approve",
+			"ssh.read": "approve",
+		}))
+		.unwrap();
+	snap.authority.capabilities = cap_map.clone();
+	snap.config.capabilities = cap_map;
+
+	let approved_cases = [
+		("ls -la src", "capability.operator.fs.read"),
+		("sort file.txt", "capability.operator.fs.read"),
+		("command -v git", "capability.operator.fs.read"),
+		("mkdir -p tmp/a", "capability.operator.fs.write"),
+		("mktemp -d", "capability.operator.fs.write"),
+		("bash -n script.sh", "capability.operator.shell.read"),
+		("ps aux", "capability.operator.shell.read"),
+		("dig example.com", "capability.operator.net.dns"),
+		("git status -sb", "capability.operator.git.read"),
+		("git --no-pager -C sub diff HEAD~1", "capability.operator.git.read"),
+		("git branch -a", "capability.operator.git.read"),
+		("git config --get user.email", "capability.operator.git.read"),
+		("git add -p", "capability.operator.git.write"),
+		("git commit -m fix", "capability.operator.git.write"),
+		("git checkout main", "capability.operator.git.write"),
+		("git restore --staged foo.rs", "capability.operator.git.write"),
+		("git reset --soft HEAD~1", "capability.operator.git.write"),
+		("git rebase main", "capability.operator.git.write"),
+		("git worktree remove /tmp/wt", "capability.operator.git.write"),
+		("gh pr view 42", "capability.operator.gh.read"),
+		("gh auth status", "capability.operator.gh.read"),
+		("gh pr create --fill", "capability.operator.gh.write"),
+		("glab mr diff 12", "capability.operator.glab.read"),
+		("glab config get editor", "capability.operator.glab.read"),
+		("glab mr note 12 -m ok", "capability.operator.glab.write"),
+		("go test ./...", "capability.operator.go.check"),
+		("mise exec -- golangci-lint run", "capability.operator.go.check"),
+		("go mod tidy", "capability.operator.go.check"),
+		("cargo nextest run -p omp-permissions", "capability.operator.rust.check"),
+		("rustfmt --edition 2024 --check src/lib.rs", "capability.operator.rust.check"),
+		("bun --cwd=packages/coding-agent run check:types", "capability.operator.js.check"),
+		("bun x tsc --noEmit", "capability.operator.js.check"),
+		("npm config get registry", "capability.operator.js.check"),
+		("uv run --with pytest pytest -q", "capability.operator.python.check"),
+		("uvx ruff format --check src/", "capability.operator.python.check"),
+		("docker compose ps", "capability.operator.docker.read"),
+		("kubectl -n prod get pods", "capability.operator.k8s.read"),
+		("kubectl --context=staging describe deploy/api", "capability.operator.k8s.read"),
+		("helm template mychart ./chart", "capability.operator.k8s.read"),
+		("brew upgrade --dry-run", "capability.operator.brew.read"),
+		("ssh -G prod.example.com", "capability.operator.ssh.read"),
+	];
+	for (cmd, expected_rule) in approved_cases {
+		let d = rt.evaluate(&bash_request("s-cap-ok", cmd), &snap);
+		assert_eq!(d.action, PermissionAction::Approve, "`{cmd}` expected Approve, got {d:?}");
+		assert_eq!(d.rule_id.as_deref(), Some(expected_rule), "`{cmd}` rule_id mismatch");
+	}
+
+	let denied_cases = [
+		("rm -rf build", "capability.operator.fs.delete"),
+		("rmdir empty", "capability.operator.fs.delete"),
+		("git clean -fd", "capability.operator.git.destructive"),
+		("git reset --hard HEAD", "capability.operator.git.destructive"),
+		("git push --force origin feat", "capability.operator.git.destructive"),
+		("git push origin +main", "capability.operator.git.destructive"),
+		("git branch -D feat", "capability.operator.git.destructive"),
+		("git checkout -- file.txt", "capability.operator.git.destructive"),
+		("git checkout .", "capability.operator.git.destructive"),
+		("git restore file.txt", "capability.operator.git.destructive"),
+		("git stash pop", "capability.operator.git.destructive"),
+		("git worktree remove -f /tmp/wt", "capability.operator.git.destructive"),
+		("gh auth status -t", "capability.operator.gh.secrets"),
+		("gh auth status --show-token", "capability.operator.gh.secrets"),
+		("gh auth token", "capability.operator.gh.secrets"),
+		("glab auth status -t", "capability.operator.glab.secrets"),
+		("glab config get token", "capability.operator.glab.secrets"),
+		("npm config get //registry.npmjs.org/:_authToken", "capability.operator.js.secrets"),
+		("kubectl -n prod get secrets", "capability.operator.k8s.secrets"),
+		("kubectl get sec/db-pass", "capability.operator.k8s.secrets"),
+		("kubectl get pods,sec", "capability.operator.k8s.secrets"),
+		("kubectl get secrets.v1", "capability.operator.k8s.secrets"),
+		("kubectl config view --raw", "capability.operator.k8s.secrets"),
+	];
+	for (cmd, expected_rule) in denied_cases {
+		let d = rt.evaluate(&bash_request("s-cap-deny", cmd), &snap);
+		assert_eq!(d.action, PermissionAction::Deny, "`{cmd}` expected Deny, got {d:?}");
+		assert_eq!(d.rule_id.as_deref(), Some(expected_rule), "`{cmd}` rule_id mismatch");
+	}
+
+	// 3. Explicit prompt capability (`git.push` non-force) and
+	//    unclassified/unsafe-flag invocations must NEVER be approved by a
+	//    broader capability.
+	let prompted_cases = [
+		"git push origin feat",
+		"git -c core.sshCommand=evil status",
+		"git --git-dir=/tmp/other status",
+		"git config credential.helper",
+		"git rebase -x evil main",
+		"git clone -c core.fsmonitor=evil https://example.com/r.git",
+		"git apply --unsafe-paths p.diff",
+		"glab mr create --push",
+		"glab api projects",
+		"gh api repos/o/r",
+		"sort -o out.txt in.txt",
+		"uv run ruff check --fix src/",
+		"go env -w GOPROXY=https://evil.test",
+		"go get example.com/pkg",
+		"bun -e console.log(1)",
+		"bun run deploy",
+		"kubectl apply -f manifest.yaml",
+		"docker run alpine id",
+		"brew install jq",
+		"ssh prod.example.com id",
+	];
+	for cmd in prompted_cases {
+		let d = rt.evaluate(&bash_request("s-cap-prompt", cmd), &snap);
+		assert_eq!(d.action, PermissionAction::Prompt, "`{cmd}` must prompt, got {d:?}");
+	}
+}
+
+#[test]
+fn builtin_bash_capabilities_enforce_env_compound_redirection_and_project_trust_boundaries() {
+	let dir = tempfile::tempdir().unwrap();
+	let agent_dir = dir.path().join("agent");
+	let cwd = dir.path().join("repo");
+	fs::create_dir_all(&agent_dir).unwrap();
+	fs::create_dir_all(&cwd).unwrap();
+
+	let rt = PermissionRuntime::new(&agent_dir);
+	let mut snap = base_snapshot(&agent_dir, &cwd);
+	snap.authority.approval_mode = "always-ask".into();
+	snap.config.approval_mode = "always-ask".into();
+	snap.authority.bash.allow_compound_commands = true;
+	snap.config.bash.allow_compound_commands = true;
+	snap.authority.bash.allowed_env_vars = vec!["GOOS".into()];
+	snap.config.bash.allowed_env_vars = vec!["GOOS".into()];
+	let caps: std::collections::BTreeMap<String, serde_json::Value> =
+		serde_json::from_value(json!({
+			"git.read": "approve",
+			"go.check": "approve",
+			"fs.delete": "deny",
+		}))
+		.unwrap();
+	snap.authority.capabilities = caps.clone();
+	snap.config.capabilities = caps;
+
+	// 1. Allowlisted env var works; un-allowlisted env var blocks capability
+	//    approval.
+	assert_eq!(
+		rt.evaluate(&bash_request("s-env", "GOOS=linux go test ./..."), &snap)
+			.action,
+		PermissionAction::Approve,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-env", "LD_PRELOAD=/tmp/evil.so git status"), &snap)
+			.action,
+		PermissionAction::Prompt,
+	);
+
+	// 2. Redirection, pipeline, and substitution never match positive
+	//    capabilities.
+	for cmd in ["git status > out.txt", "git status | cat", "git status $(id)"] {
+		assert_eq!(
+			rt.evaluate(&bash_request("s-redir", cmd), &snap).action,
+			PermissionAction::Prompt,
+			"`{cmd}` must not approve via capability",
+		);
+	}
+
+	// 3. Compound `&&`: all-covered chain approves; partial or unconfigured
+	//    chain prompts; chain containing a denied capability denies (even when
+	//    allowCompoundCommands is false).
+	assert_eq!(
+		rt.evaluate(&bash_request("s-and", "git status && go test ./..."), &snap)
+			.action,
+		PermissionAction::Approve,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-and", "git status && git push origin main"), &snap)
+			.action,
+		PermissionAction::Prompt,
+		"unconfigured git.push must not piggyback on git.read",
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-and", "git status && curl https://evil.test"), &snap)
+			.action,
+		PermissionAction::Prompt,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-and", "git status && rm -rf /tmp/x"), &snap)
+			.action,
+		PermissionAction::Deny,
+	);
+	snap.authority.bash.allow_compound_commands = false;
+	snap.config.bash.allow_compound_commands = false;
+	assert_eq!(
+		rt.evaluate(&bash_request("s-and-off", "git status && go test ./..."), &snap)
+			.action,
+		PermissionAction::Prompt,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-and-off", "git status && rm -rf /tmp/x"), &snap)
+			.action,
+		PermissionAction::Deny,
+	);
+
+	// 4. Operator-wins trust boundary: project cannot approve what operator
+	//    prompts, but project can tighten operator-approved commands to deny.
+	let mut trust_snap = base_snapshot(&agent_dir, &cwd);
+	trust_snap.authority.approval_mode = "always-ask".into();
+	trust_snap.config.approval_mode = "always-ask".into();
+	trust_snap.config.capabilities =
+		serde_json::from_value(json!({ "git.read": "approve" })).unwrap();
+	assert_eq!(
+		rt.evaluate(&bash_request("s-trust", "git status"), &trust_snap)
+			.action,
+		PermissionAction::Prompt,
+		"project capability approve must not loosen operator always-ask",
+	);
+
+	trust_snap.authority.approval_mode = "yolo".into();
+	trust_snap.config.approval_mode = "yolo".into();
+	trust_snap.config.capabilities =
+		serde_json::from_value(json!({ "git.destructive": "deny" })).unwrap();
+	assert_eq!(
+		rt.evaluate(&bash_request("s-trust", "git reset --hard"), &trust_snap)
+			.action,
+		PermissionAction::Deny,
+		"project capability deny must tighten operator yolo",
+	);
+}
+
+#[test]
+fn builtin_read_capability_aggregates_all_read_capabilities_and_preserves_overrides() {
+	let dir = tempfile::tempdir().unwrap();
+	let agent_dir = dir.path().join("agent");
+	let cwd = dir.path().join("repo");
+	fs::create_dir_all(&agent_dir).unwrap();
+	fs::create_dir_all(&cwd).unwrap();
+
+	let rt = PermissionRuntime::new(&agent_dir);
+	let mut snap = base_snapshot(&agent_dir, &cwd);
+	snap.authority.approval_mode = "always-ask".into();
+	snap.config.approval_mode = "always-ask".into();
+	snap.authority.bash.allow_compound_commands = true;
+	snap.config.bash.allow_compound_commands = true;
+
+	let cap_map: std::collections::BTreeMap<String, serde_json::Value> =
+		serde_json::from_value(json!({
+			"builtin.read": "approve",
+		}))
+		.unwrap();
+	snap.authority.capabilities = cap_map.clone();
+	snap.config.capabilities = cap_map;
+
+	// 1. Approves every built-in `.read` capability and clean `&&` chains of
+	//    them.
+	for cmd in [
+		"ls -la src",
+		"bash -n script.sh",
+		"git status -sb",
+		"gh pr view 42",
+		"glab mr diff 12",
+		"docker ps",
+		"kubectl get pods",
+		"brew list",
+		"ssh -G example.com",
+		"git status && ls -la",
+	] {
+		let d = rt.evaluate(&bash_request("s-builtin-read", cmd), &snap);
+		assert_eq!(d.action, PermissionAction::Approve, "expected approve for `{cmd}`: {d:?}");
+		assert_eq!(d.rule_id.as_deref(), Some("capability.operator.builtin.read"));
+	}
+
+	// 2. Does NOT approve non-`.read`, secret, destructive, or mixed chains.
+	for cmd in [
+		"dig example.com",
+		"mkdir -p tmp/a",
+		"rm -rf /tmp/x",
+		"git commit -m fix",
+		"git push origin main",
+		"git reset --hard",
+		"cargo test",
+		"gh auth token",
+		"glab auth status -t",
+		"kubectl get secrets",
+		"git status && git push",
+	] {
+		let d = rt.evaluate(&bash_request("s-builtin-read-no", cmd), &snap);
+		assert_eq!(d.action, PermissionAction::Prompt, "expected prompt for `{cmd}`: {d:?}");
+	}
+
+	// 3. Stricter per-capability rules beat `builtin.read: approve` standalone
+	//    and in `&&` chains.
+	let override_map: std::collections::BTreeMap<String, serde_json::Value> =
+		serde_json::from_value(json!({
+			"builtin.read": "approve",
+			"k8s.read": "prompt",
+			"docker.read": "deny",
+		}))
+		.unwrap();
+	snap.authority.capabilities = override_map.clone();
+	snap.config.capabilities = override_map;
+
+	assert_eq!(
+		rt.evaluate(&bash_request("s-ovr", "kubectl get pods"), &snap)
+			.action,
+		PermissionAction::Prompt,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-ovr", "git status && kubectl get pods"), &snap)
+			.action,
+		PermissionAction::Prompt,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-ovr", "docker ps"), &snap)
+			.action,
+		PermissionAction::Deny,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-ovr", "git status && docker ps"), &snap)
+			.action,
+		PermissionAction::Deny,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-ovr", "git status"), &snap)
+			.action,
+		PermissionAction::Approve,
+	);
+
+	// 4. Operator-wins trust boundary: project can tighten via `builtin.read:
+	//    deny`, and cannot loosen operator `k8s.read: prompt` via project
+	//    `builtin.read: approve`.
+	let mut tighten = base_snapshot(&agent_dir, &cwd);
+	tighten.authority.approval_mode = "always-ask".into();
+	tighten.config.approval_mode = "always-ask".into();
+	tighten.authority.capabilities =
+		serde_json::from_value(json!({ "builtin.read": "approve", "k8s.read": "prompt" })).unwrap();
+	tighten.config.capabilities =
+		serde_json::from_value(json!({ "builtin.read": "approve" })).unwrap();
+	assert_eq!(
+		rt.evaluate(&bash_request("s-br-trust", "kubectl get pods"), &tighten)
+			.action,
+		PermissionAction::Prompt,
+	);
+
+	tighten.config.capabilities = serde_json::from_value(json!({ "builtin.read": "deny" })).unwrap();
+	assert_eq!(
+		rt.evaluate(&bash_request("s-br-trust", "git status"), &tighten)
+			.action,
+		PermissionAction::Deny,
+	);
+	// 5. Sibling built-in aggregate groups: `builtin.check`, `builtin.secrets`,
+	//    and `builtin.destructive`.
+	let mut groups = base_snapshot(&agent_dir, &cwd);
+	groups.authority.approval_mode = "always-ask".into();
+	groups.config.approval_mode = "always-ask".into();
+	groups.authority.capabilities = serde_json::from_value(json!({
+		"builtin.check": "approve",
+		"builtin.remote_read": "approve",
+		"builtin.write": "approve",
+		"builtin.remote_write": "prompt",
+		"builtin.secrets": "deny",
+		"builtin.destructive": "deny",
+	}))
+	.unwrap();
+	groups.config.capabilities = groups.authority.capabilities.clone();
+	assert_eq!(
+		rt.evaluate(&bash_request("s-grp", "cargo test"), &groups)
+			.action,
+		PermissionAction::Approve,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-grp", "kubectl get secrets"), &groups)
+			.action,
+		PermissionAction::Deny,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-grp", "git reset --hard"), &groups)
+			.action,
+		PermissionAction::Deny,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-grp", "rm -rf build"), &groups)
+			.action,
+		PermissionAction::Deny,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-grp", "dig example.com"), &groups)
+			.action,
+		PermissionAction::Approve,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-grp", "git commit -m test"), &groups)
+			.action,
+		PermissionAction::Approve,
+	);
+	assert_eq!(
+		rt.evaluate(&bash_request("s-grp", "git push origin main"), &groups)
+			.action,
+		PermissionAction::Prompt,
+	);
+}
