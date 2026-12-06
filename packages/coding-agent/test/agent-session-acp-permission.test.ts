@@ -15,6 +15,7 @@ import { callSessionTool } from "@oh-my-pi/pi-coding-agent/eval/js/tool-bridge";
 import type { ExtensionRunner } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/runner";
 import { ExtensionToolWrapper } from "@oh-my-pi/pi-coding-agent/extensibility/extensions/wrapper";
 import { createMCPToolName } from "@oh-my-pi/pi-coding-agent/mcp/tool-bridge";
+import { permissionService } from "@oh-my-pi/pi-coding-agent/permissions/service";
 import { AgentSession } from "@oh-my-pi/pi-coding-agent/session/agent-session";
 import { AuthStorage } from "@oh-my-pi/pi-coding-agent/session/auth-storage";
 import type {
@@ -25,6 +26,7 @@ import type {
 import { convertToLlm } from "@oh-my-pi/pi-coding-agent/session/messages";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { AskTool } from "@oh-my-pi/pi-coding-agent/tools/ask";
 import { BashTool } from "@oh-my-pi/pi-coding-agent/tools/bash";
 import { computerTurnInFlight, registerComputerController } from "@oh-my-pi/pi-coding-agent/tools/computer/supervisor";
 import { EvalTool } from "@oh-my-pi/pi-coding-agent/tools/eval";
@@ -86,20 +88,48 @@ function evalToolSession(bridge: ClientBridge = makeBridge({ outcome: "cancelled
 	return toolSession;
 }
 
-/** ClientBridge that records every permission request and answers with `outcome`. */
+/** ClientBridge that records every permission request (and the option kinds offered) and answers with `outcome`. */
 function makeBridge(
-	outcome: ClientBridgePermissionOutcome = selected("allow_once"),
-): ClientBridge & { requests: ClientBridgePermissionToolCall[] } {
+	outcome:
+		| ClientBridgePermissionOutcome
+		| ((offered: string[]) => ClientBridgePermissionOutcome) = selected("allow_once"),
+): ClientBridge & { requests: ClientBridgePermissionToolCall[]; offered: string[][] } {
 	const requests: ClientBridgePermissionToolCall[] = [];
+	const offered: string[][] = [];
 	return {
 		requests,
+		offered,
 		capabilities: { requestPermission: true },
-		async requestPermission(toolCall) {
+		async requestPermission(toolCall, options) {
+			const kinds = options.map(option => option.kind);
 			requests.push(toolCall);
-			return outcome;
+			offered.push(kinds);
+			return typeof outcome === "function" ? outcome(kinds) : outcome;
 		},
 	};
 }
+
+/** Run `body` with an inline policy registered, unregistering it afterwards. */
+async function withInlinePolicy(
+	spec: { id: string; scope: "user" | "project"; source: string },
+	body: () => Promise<void>,
+): Promise<void> {
+	permissionService.registerInlinePolicy({ ...spec, workspaceCwd: tempDir.path() });
+	try {
+		await body();
+	} finally {
+		permissionService.unregisterInlinePolicy(spec.id, spec.scope);
+	}
+}
+
+/** Operator policy prompting ACP bash calls (no grant options, so only once/reject are offered). */
+const acpBashPrompt = (extra: string) => `package omp.permissions
+import rego.v1
+prompt contains {"rule_id": "test.acp_bash_prompt", "reason": "ACP bash"${extra}} if {
+	input.channel == "acp"
+	input.subject.name == "bash"
+}
+`;
 
 /** ClientBridge whose permission dialog stays open until the test (or afterEach) answers it. */
 function dialogBridge() {
@@ -469,7 +499,8 @@ it("always-ask ACP bash: grants satisfy the inner prompt, patterns decide, persi
 		],
 	};
 	const settings = Settings.isolated(settingsOverrides);
-	const bridge = makeBridge(selected("allow_always"));
+	// Critical prompts offer no "always" option, so the client answers once there.
+	const bridge = makeBridge(kinds => selected(kinds.includes("allow_always") ? "allow_always" : "allow_once"));
 	const bashTool = makeFakeTool("bash");
 	bashTool.approval = new BashTool({ ...makeToolSession(bridge), settings }).approval;
 	const editTool = makeFakeTool("edit");
@@ -703,6 +734,127 @@ it.each<[string, ClientBridgePermissionOutcome, RegExp]>([
 
 	await expect(run("bash", { command: "echo hi" })).rejects.toThrow(error);
 	expect(bashTool.executeCalls).toBe(0);
+});
+
+it("rejects a selected option ID that this request did not offer", async () => {
+	const bashTool = makeFakeTool("bash");
+	const bridge = makeBridge(selected("allow_always"));
+	await withInlinePolicy({ id: "acp-unoffered-option", scope: "user", source: acpBashPrompt("") }, async () => {
+		await gate([bashTool], bridge);
+
+		await expect(run("bash", { command: "echo hi" })).rejects.toThrow(/unknown option ID: allow_always/);
+	});
+	expect(bridge.offered).toEqual([["allow_once", "reject_once"]]);
+	expect(bashTool.executeCalls).toBe(0);
+});
+
+it("ACP-approved bash at read hands the inner wrapper's bash handoff the read tier", async () => {
+	// The inner gate's ACP bypass approves at the subject tier (exec for a plain tool); the
+	// handoff to BashTool's URL filesystem must stay at the tier the ACP gate authorized.
+	const settings = Settings.isolated({});
+	const handoffs: unknown[] = [];
+	const bashTool = {
+		name: "bash",
+		label: "bash",
+		description: "Fake bash",
+		parameters: type({ "command?": "string" }),
+		async execute(toolCallId: string, args: { command?: string }) {
+			handoffs.push(permissionService.getBashAuthorization(toolCallId, args.command ?? "", settings, undefined));
+			return { content: [{ type: "text" as const, text: "ok" }] };
+		},
+	} as unknown as AgentTool;
+	const bridge = makeBridge(selected("allow_once"));
+	await withInlinePolicy(
+		{ id: "acp-read-tier", scope: "user", source: acpBashPrompt(', "tier": "read"') },
+		async () => {
+			await gate([wrapWithoutUi(bashTool)], bridge);
+			await run("bash", { command: "echo hi" }, { ctx: { settings } as never });
+		},
+	);
+	expect(bridge.requests).toHaveLength(1);
+	expect(handoffs).toEqual([{ tier: "read", sessionChecked: true }]);
+});
+
+it("preserves headless ask cancellation when ACP supplies the execution context", async () => {
+	const bridge = makeBridge(selected("allow_once"));
+	await gate([new AskTool(makeToolSession(bridge)) as AgentTool], bridge, { "tools.approvalMode": "yolo" });
+	await expect(run("ask", { html: "<form></form>" })).rejects.toThrow("Ask tool requires interactive mode");
+});
+
+it.each([
+	["an automatic approval", "approve", { settings: Settings.isolated({}) }],
+	["an automatic approval without a context", "approve", undefined],
+	["a prompted approval without a context", "prompt", undefined],
+] as const)("%s hands the inner wrapper's bash handoff the ACP-authorized tier", async (_label, action, ctx) => {
+	// The ACP-only rule authorizes bash at read; the inner (interactive) evaluation approves it at exec.
+	const handoffs: unknown[] = [];
+	const bashTool = {
+		name: "bash",
+		label: "bash",
+		description: "Fake bash",
+		parameters: type({ "command?": "string" }),
+		async execute(
+			toolCallId: string,
+			args: { command?: string },
+			_signal: unknown,
+			_onUpdate: unknown,
+			context?: AgentToolContext,
+		) {
+			handoffs.push(
+				permissionService.getBashAuthorization(toolCallId, args.command ?? "", context?.settings, undefined)?.tier,
+			);
+			return { content: [{ type: "text" as const, text: "ok" }] };
+		},
+	} as unknown as AgentTool;
+	const bridge = makeBridge(selected("allow_once"));
+	const source = `package omp.permissions
+import rego.v1
+${action} contains {"rule_id": "test.acp_bash_read", "reason": "ACP bash", "tier": "read"} if {
+	input.channel == "acp"
+	input.subject.name == "bash"
+}
+`;
+	await withInlinePolicy({ id: "acp-read-tier-paths", scope: "user", source }, async () => {
+		await gate([wrapWithoutUi(bashTool)], bridge);
+		await run("bash", { command: "echo hi" }, { ctx: ctx as AgentToolContext | undefined });
+	});
+	expect(bridge.requests).toHaveLength(action === "prompt" ? 1 : 0);
+	expect(handoffs).toEqual(["read"]);
+});
+
+it("a built-in mode prompt is remembered tool-wide, a project-tightened one is not", async () => {
+	const builtinTool = makeFakeTool("bash");
+	const builtin = makeBridge(selected("allow_always"));
+	await gate([builtinTool], builtin);
+	await run("bash", { command: "echo one" });
+	await run("bash", { command: "echo two" });
+	expect(builtin.offered).toEqual([["allow_once", "allow_always", "reject_once", "reject_always"]]);
+	expect(builtinTool.executeCalls).toBe(2);
+	await session!.dispose();
+	session = undefined;
+
+	const mergedTool = makeFakeTool("bash");
+	const merged = makeBridge(selected("allow_once"));
+	await withInlinePolicy(
+		{
+			id: "acp-project-bash-prompt",
+			scope: "project",
+			source: `package omp.permissions
+import rego.v1
+prompt contains {"rule_id": "proj.bash_confirm", "reason": "Project confirms bash", "prompt": {"cacheable": true, "options": []}} if {
+	input.subject.name == "bash"
+}
+`,
+		},
+		async () => {
+			await gate([mergedTool], merged);
+			await run("bash", { command: "echo one" });
+			await run("bash", { command: "echo two" });
+		},
+	);
+	expect(merged.offered).toHaveLength(2);
+	for (const kinds of merged.offered) expect(kinds).not.toContain("allow_always");
+	expect(mergedTool.executeCalls).toBe(2);
 });
 
 it.each<["allow_always" | "reject_always", "new" | "switch"]>([
