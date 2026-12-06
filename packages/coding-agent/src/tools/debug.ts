@@ -34,7 +34,7 @@ import type {
 } from "../dap";
 import debugDescription from "../prompts/tools/debug.md" with { type: "text" };
 import type { ToolSession } from ".";
-import { truncateForPrompt } from "./approval";
+import { truncateForPrompt } from "../permissions";
 import type { OutputMeta } from "./output-meta-format";
 import { formatPathRelativeToCwd, resolveToCwd } from "./path-utils";
 import { replaceTabs, truncateToWidth } from "../utils/text-width";
