@@ -266,7 +266,7 @@ import {
 import { type ConfiguredThinkingLevel } from "../utils/render-utils";
 import { isAttachmentOnlyTitleInput, isLowSignalTitleInput } from "../tiny/text";
 import type { ImageAttachmentEntry, ToolSession } from "../tools";
-import { resolveApproval } from "../tools/approval";
+import { buildToolPermissionRequest, permissionService } from "../permissions";
 import { type AskToolDetails } from "../tools/details/ask";
 import { recoverAskHtml } from "../tools/ask";
 import {
@@ -661,7 +661,6 @@ import {
 	cfgTodoBackend,
 	cfgTodoEnabled,
 	NATIVE_TODO_BACKEND,
-	cfgToolsApproval,
 } from "../tools/settings";
 import { cfgTtsrJudge } from "../export/ttsr-settings";
 
@@ -1242,6 +1241,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	#subagentObservers: SessionObserverRegistry | undefined;
 	#goalTurnCounter = 0;
 	#planReferenceSent = false;
+	#lastPermissionSessionId: string | undefined;
 	#planReferencePath = "local://PLAN.md";
 	#planReferenceApproved = false;
 	#clientBridge: ClientBridge | undefined;
@@ -2434,6 +2434,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				isHiddenUserCompanion(previous) && (isHiddenUserCompanion(next) || isUserQueuedMessage(next)),
 		);
 		this.sessionManager = config.sessionManager;
+		this.#lastPermissionSessionId = this.sessionManager.getSessionId();
 		// Only a recorded approval may turn a draft file into an execution reference.
 		for (const entry of this.sessionManager.getBranch().reverse()) {
 			if (entry.type !== "mode_change") continue;
@@ -3416,6 +3417,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			resetCodexProviderAfterCompaction: compaction => this.#resetCodexProviderAfterCompaction(compaction),
 			resetPlanReference: () => {
 				this.#planReferenceSent = false;
+				permissionService.resetNudgesOnCompaction(this.sessionManager.getSessionId(), this.settings);
 			},
 			syncTodoPhasesFromBranch: () => {
 				this.#todo.syncFromBranch();
@@ -6488,9 +6490,28 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// call never reaches extensions. Deny is mode-independent (tool decision
 		// or user policy), so resolving under the most permissive mode is exact;
 		// the wrapper still enforces the mode-accurate gate before execution.
-		const userPolicies: Record<string, unknown> = cfgToolsApproval.get(this.settings);
+		const pluginDiscovery =
+			permissionService.getCachedPluginDiscovery(runner.cwd) ??
+			(await permissionService.loadPluginPoliciesWithStatus(runner.cwd));
 		const approvalArgs = computer ? { actions: computer.actions } : ctx.args;
-		if (resolveApproval(ctx.tool, approvalArgs, "yolo", userPolicies).policy === "deny") {
+		const preDecision = permissionService.evaluateSync(
+			buildToolPermissionRequest({
+				sessionId: runner.sessionId,
+				tool: ctx.tool,
+				args: approvalArgs,
+				cwd: runner.cwd,
+				availableTools: this.getActiveToolNames(),
+				hasUI: runner.hasUI?.() ?? false,
+				aliases: ctx.tool.customWireName ? [ctx.tool.customWireName] : undefined,
+				shell: ctx.tool.name === "bash" ? this.settings.getShellConfig().shell : undefined,
+				toolCommands:
+					ctx.tool.name === "bash"
+						? (ctx.tool as { approvalToolCommands?: () => string[] }).approvalToolCommands?.()
+						: undefined,
+			}),
+			{ settings: this.settings, cwd: runner.cwd, pluginDiscovery },
+		);
+		if (preDecision.action === "deny" && preDecision.rule_id !== "builtin.tool_interceptor") {
 			return undefined;
 		}
 		const eventArgs = computer
@@ -7628,7 +7649,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		} catch (error) {
 			logger.warn("Failed to emit session_shutdown event", { error: String(error) });
 		}
-
+		const currentPermSessionId = this.sessionManager.getSessionId();
+		permissionService.clearSession(currentPermSessionId, this.settings);
+		if (this.#lastPermissionSessionId && this.#lastPermissionSessionId !== currentPermSessionId) {
+			permissionService.clearSession(this.#lastPermissionSessionId, this.settings);
+		}
 		// Stop fallback extension timers before aborting deferred work they could enqueue.
 		this.#fallbackExtensionTimers?.clearAll();
 		this.abortRetry();
@@ -9140,6 +9165,12 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 	/** Drop mutable tool decisions and directives owned by the previous logical session. */
 	#clearSessionScopedToolState(): void {
+		const currentPermSessionId = this.sessionManager.getSessionId();
+		if (this.#lastPermissionSessionId && this.#lastPermissionSessionId !== currentPermSessionId) {
+			permissionService.clearSession(this.#lastPermissionSessionId, this.settings);
+			this.#extensionRunner?.rebindInlinePolicySession(currentPermSessionId);
+		}
+		this.#lastPermissionSessionId = currentPermSessionId;
 		this.agent.clearDeferredToolDirectives();
 		this.#toolChoiceQueue.clear();
 		this.#tools.clearAcpPermissionDecisions();
