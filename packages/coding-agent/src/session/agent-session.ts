@@ -1288,6 +1288,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	 */
 	#runningJobCalls = new Set<string>();
 	#runStateListeners = new Set<(state: "running" | "idle") => void>();
+	#speculationListeners = new Set<() => void>();
 	/** Epoch ms the current run went `running`; undefined while idle. */
 	#runStartedAt: number | undefined;
 	/** Bumped at every `agent_start`; lets a late loop end tell it was overtaken by a newer loop. */
@@ -3510,6 +3511,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			memoryBackendSession: () => this,
 			emitSessionEvent: (event, options) => this.#emitSessionEvent(event, options),
 			emitNotice: (level, message, source) => this.emitNotice(level, message, source),
+			onSpeculationChange: () => this.#emitSpeculationChange(),
 			scheduleAgentContinue: options => this.#scheduleAgentContinue(options),
 			scheduleCompactionContinuation: options => this.#scheduleCompactionContinuation(options),
 			persistTurnMessagesForMidRunCompaction: context => this.#persistTurnMessagesForMidRunCompaction(context),
@@ -4702,6 +4704,18 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 				listener(state);
 			} catch (error) {
 				logger.warn("AgentSession run-state listener threw", {
+					error: error instanceof Error ? error.message : String(error),
+				});
+			}
+		}
+	}
+
+	#emitSpeculationChange(): void {
+		for (const listener of this.#speculationListeners) {
+			try {
+				listener();
+			} catch (error) {
+				logger.warn("AgentSession speculation listener threw", {
 					error: error instanceof Error ? error.message : String(error),
 				});
 			}
@@ -6398,6 +6412,9 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			if (signal.aborted || this.#isDisposed || this.#abortInProgress) {
 				return { status: "skipped", reason: "session-unavailable" };
 			}
+			if (request.options.shouldContinue && !request.options.shouldContinue()) {
+				return { status: "skipped", reason: "should-continue-false" };
+			}
 			for (;;) {
 				try {
 					if (!this.agent.state.isStreaming) onStart?.();
@@ -7067,6 +7084,11 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 	subscribeRunState(listener: (state: "running" | "idle") => void): () => void {
 		this.#runStateListeners.add(listener);
 		return () => this.#runStateListeners.delete(listener);
+	}
+
+	subscribeSpeculationState(listener: () => void): () => void {
+		this.#speculationListeners.add(listener);
+		return () => this.#speculationListeners.delete(listener);
 	}
 
 	/**
@@ -8129,6 +8151,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		const previousSessionId = this.sessionId;
 		const closedProviderSessions = this.#providerSessionState.size;
 		this.#closeAllProviderSessions("fresh session");
+		this.#maintenance.cancelSpeculation();
 		this.#freshProviderSessionId = Bun.randomUUIDv7();
 		this.#syncAgentSessionId();
 		this.#memory.rekeyForCurrentSessionId();
@@ -8184,6 +8207,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		this.#promptGeneration++;
 		await this.#cancelPostPromptTasks();
 		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
 
 		// Drop the conversation: messages, queued steers/follow-ups, pending tool
 		// calls, and error state. agent.reset() keeps the model and system prompt.
@@ -14032,6 +14056,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		let advisorRecordersDetached = false;
 		await this.abort();
 		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
 		this.#closeAllProviderSessions("new session");
 		await this.#bash.flushPending();
 		this.#flushExcludedRows();
@@ -16083,6 +16108,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 			// model checks, so a rejected switch keeps them, and before hooks hear of the switch,
 			// so jobs they start belong to the resumed session. Deliveries are held until now.
 			if (switchingToDifferentSession) this.#cancelOwnAsyncJobs();
+			this.#maintenance.cancelSpeculation();
 
 			this.#reseedCostGate();
 			await this.#secrets.load(
@@ -16462,6 +16488,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 
 		const bashTransition = this.#bash.beginSessionTransition();
 		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();
 
@@ -16612,6 +16639,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		await this.sessionManager.flush();
 		const bashTransition = this.#bash.beginSessionTransition();
 		this.#cancelOwnAsyncJobs();
+		this.#maintenance.cancelSpeculation();
 		this.#abortAutolearnCapture();
 		await this.#drainAutolearnCapture();
 
@@ -16913,6 +16941,7 @@ export class AgentSession implements SettingsScope, AgentViewSession {
 		// All cancellation/no-op exits are behind us. Invalidate prompt setup
 		// admitted on the abandoned branch before committing any tree changes.
 		this.#promptGeneration++;
+		this.#maintenance.cancelSpeculation();
 
 		// Determine the new leaf position based on target type
 		let newLeafId: string | null;
