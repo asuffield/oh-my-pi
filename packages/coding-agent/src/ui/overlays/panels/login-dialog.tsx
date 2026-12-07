@@ -191,7 +191,9 @@ export class LoginDialogState {
 			this.pieces.set(pieces.map((piece, i) => (i === mounted ? { kind: "field", field } : piece)));
 			this.steps.set(
 				untrack(this.steps).map(step =>
-					step.kind === "input" && step.field === previous ? { ...step, field } : step,
+					step.kind === "input" && step.field === previous
+						? { kind: "input", message: step.message, field }
+						: step,
 				),
 			);
 		} else {
@@ -214,6 +216,21 @@ export class LoginDialogState {
 			() => {
 				if (this.#reject !== reject) return;
 				this.#resolve = this.#reject = undefined;
+				this.steps.set(untrack(this.steps).filter(step => !(step.kind === "input" && step.field === field)));
+				if (untrack(this.field) === field) {
+					const pieces = untrack(this.pieces);
+					const fieldIndex = pieces.findIndex(piece => piece.kind === "field" && piece.field === field);
+					if (fieldIndex !== -1) {
+						let start = fieldIndex;
+						let end = fieldIndex + 1;
+						if (pieces[start - 1]?.kind === "text") {
+							start--;
+							if (pieces[start - 1]?.kind === "spacer") start--;
+						}
+						if (pieces[end]?.kind === "text") end++;
+						this.pieces.set([...pieces.slice(0, start), ...pieces.slice(end)]);
+					}
+				}
 				reject(signal.reason instanceof Error ? signal.reason : new Error("Login input cancelled"));
 			},
 			{ once: true },
@@ -275,7 +292,15 @@ export class LoginDialogState {
 		const resolve = this.#resolve;
 		if (!resolve) return;
 		this.#resolve = this.#reject = undefined;
-		resolve(untrack(untrack(this.field).text));
+		const field = untrack(this.field);
+		const raw = untrack(field.text);
+		const answer = field.secret ? "********" : raw;
+		this.steps.set(
+			untrack(this.steps).map(step =>
+				step.kind === "input" && step.field === field && step.answer === undefined ? { ...step, answer } : step,
+			),
+		);
+		resolve(raw);
 	}
 
 	cancel(): void {
@@ -340,6 +365,14 @@ function Done(props: { readonly message: string; readonly nodeKey: string }): JS
 		<row key={props.nodeKey} role="omp.login.done" gap="sm" align="baseline" tone={problem ? "warning" : undefined}>
 			<icon key="icon" name={problem ? "warn" : "check"} />
 			<text key="text" wrap="word" text={sheetText(props.message).replace(/…$/, "")} />
+		</row>
+	);
+}
+
+function Pending(props: { readonly message: string; readonly nodeKey: string }): JSXNode {
+	return (
+		<row key={props.nodeKey} role="omp.login.pending" gap="sm" align="baseline" tone="muted">
+			<text key="text" wrap="word" text={sheetText(props.message)} />
 		</row>
 	);
 }
@@ -444,11 +477,18 @@ export function LoginDialog(props: { readonly state: LoginDialogState }): JSXNod
 							}
 							const status: JSXNode[] = [];
 							const live = steps.findLastIndex(step => step.kind === "progress");
+							const waitingForInput = steps.some(step => step.kind === "input" && step.answer === undefined);
+							const lastInput = steps.findLastIndex(step => step.kind === "input");
 							steps.forEach((step, index) => {
 								if (step.kind === "progress") {
+									const isProblem = PROGRESS_PROBLEM.test(step.message);
+									const isPaused = index === live && waitingForInput && !isProblem;
+									const isLive = index === live && !waitingForInput && lastInput < live && !isProblem;
 									status.push(
-										index === live ? (
+										isLive ? (
 											<Live message={step.message} nodeKey={`p${index}`} />
+										) : isPaused ? (
+											<Pending message={step.message} nodeKey={`p${index}`} />
 										) : (
 											<Done message={step.message} nodeKey={`p${index}`} />
 										),
