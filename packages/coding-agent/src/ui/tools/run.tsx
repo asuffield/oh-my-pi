@@ -56,6 +56,7 @@ export interface RunFootProps {
 	/** Quiet facts (job, service, artifact), muted and ` · `-joined. */
 	readonly facts?: readonly string[];
 	/** Truncation / artifact notices, appended in `warning`. */
+	readonly liveClock?: boolean;
 	readonly meta?: OutputMeta;
 }
 
@@ -73,7 +74,7 @@ export function RunFoot(props: RunFootProps): JSXNode {
 		factSpans.push({ t: notice, s: "warning" });
 	}
 	const ms = props.elapsedMs === undefined ? undefined : Math.max(0, Math.round(props.elapsedMs));
-	const live = props.state === "running" || props.state === "background";
+	const live = props.liveClock ?? (props.state === "running" || props.state === "background");
 	return (
 		<row key="foot" role="omp.run.foot" gap="sm" align="center">
 			<text key="state" role="omp.run.state" spans={[{ t: state.word }]} tone={state.tone} />
