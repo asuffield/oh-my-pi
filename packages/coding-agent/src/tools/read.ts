@@ -92,7 +92,7 @@ import { executeReadUrl, fetchReadUrl, parseReadUrlTarget, type ReadUrlEntry } f
 import { earlierCalls, type FileTouchingTool, fileOrder } from "./earlier-calls";
 import { truncateForPrompt } from "./approval";
 import { approvalDirectoryKey } from "./approval-cache";
-import { approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
+import { approvalRevKey, approvalTargetKey, approvalTargetNamesFile, isApprovalPublicUrl } from "./approval-targets";
 import { resolveArtifactSpillThreshold, resolveInlineByteCapBudget, resolveOutputMaxColumns } from "./output-meta";
 import {
 	expandPath,
@@ -915,7 +915,7 @@ interface FilesystemReadOptions {
 	sel?: string;
 	/** Marks the backing file as immutable even without a `located` URL. */
 	immutable?: boolean;
-	/** Model-facing display path when reading a temp backing file without a `located` URL. */
+	/** Model-facing path naming a temp backing file without a `located` URL in messages; hints never use it. */
 	displayPath?: string;
 	question?: string;
 	/** Model-facing path for `?q=` hints; defaults to the displayed file path. */
@@ -977,6 +977,8 @@ const readSchema = type({
 });
 
 const MAX_READ_TREE_BLOB_BYTES = 32 * 1024 * 1024;
+/** A symlink blob holds only its target path; anything larger is not a target worth loading. */
+const MAX_SYMLINK_TARGET_BYTES = 4096;
 
 /** Range and display arguments other harnesses' read tools take, translated into inline `path` selectors. */
 const RANGE_ARGUMENT_KEYS = [
@@ -1563,6 +1565,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const rawRev =
 			args && typeof args === "object" && "rev" in args && typeof args.rev === "string" ? args.rev.trim() : "";
 		const withoutImageQuestion = splitImageQuestionTarget(rawPath).path;
+		if (rawRev) {
+			// At a revision a selector-shaped suffix is always a selector (no literal `notes:1` entry is
+			// probed), so one grant on the base path covers every range of that file at that revision.
+			const key = approvalTargetKey(this.session.cwd, splitPathAndSel(withoutImageQuestion).path);
+			return key === undefined ? undefined : [approvalRevKey(rawRev, key)];
+		}
 		const router = InternalUrlRouter.instance();
 		// Authorization must key what execution reads: an existing literal file like `notes:1` is
 		// read literally, so its grant belongs to `notes:1`, not to `notes`.
@@ -1577,7 +1585,6 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		}
 		const key = approvalTargetKey(this.session.cwd, selectorless);
 		if (key === undefined) return undefined;
-		if (rawRev) return [`git-rev://${encodeURIComponent(rawRev)}/${key}`];
 		// A directory read lists that folder itself, so it keys as the folder grant: approving it
 		// covers the folder's own entries, and a parent folder's grant never authorizes reading a
 		// subfolder's contents.
@@ -2525,14 +2532,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const readPath = imageQuestion.path;
 		const question = imageQuestion.question;
 		const gitRev = await resolveGitRev(this.session, rev, signal);
-		const literalAbs = path.resolve(this.session.cwd, expandPath(readPath));
-		const literalRel = toRepoRelPath(gitRev.repoRoot, literalAbs);
-		const literalEntry =
-			literalRel !== "" ? await gitRev.repo.treeEntryInfo(gitRev.commitSha, literalRel, signal) : null;
-		const { path: rawBasePath, sel } = literalEntry ? { path: readPath, sel: undefined } : splitPathAndSel(readPath);
-		if (rawBasePath.includes(":") && archiveFormatFromPath(rawBasePath.split(":", 1)[0]) !== undefined) {
-			throw new ToolError(`Cannot combine \`rev\` with archive paths: ${rawBasePath}`);
-		}
+		// At a revision a selector-shaped suffix is always a selector, never part of a tree entry's name, so
+		// execution reads the file `approvalCacheTargets` keys. Other colons (`backup.zip:notes`) stay in the name.
+		const { path: rawBasePath, sel } = splitPathAndSel(readPath);
 		const parsedSel = parseSel(sel);
 		if (sel !== undefined && parsedSel.kind === "none") {
 			throw new ToolError(
@@ -2545,10 +2547,13 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 
 		const expandedBase = expandPath(rawBasePath);
 		const absPath = path.resolve(this.session.cwd, expandedBase);
-		const rel = literalEntry ? literalRel : toRepoRelPath(gitRev.repoRoot, absPath);
+		const rel = toRepoRelPath(gitRev.repoRoot, absPath);
 
-		const entry = literalEntry ?? (await gitRev.repo.treeEntryInfo(gitRev.commitSha, rel, signal));
+		const entry = await gitRev.repo.treeEntryInfo(gitRev.commitSha, rel, signal);
 		if (!entry) {
+			if (rawBasePath.includes(":") && archiveFormatFromPath(rawBasePath.split(":", 1)[0]) !== undefined) {
+				throw new ToolError(`Cannot combine \`rev\` with archive paths: ${rawBasePath}`);
+			}
 			throw new ToolError(`Path not found at git revision ${gitRev.rev}: ${rel || "."}`);
 		}
 
@@ -2576,7 +2581,12 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 					.done();
 			case VcsTreeNodeKind.Symlink: {
 				if (question !== undefined) throw new ToolError(IMAGE_QUESTION_SELECTOR_ERROR);
-				const linkBlob = await gitRev.repo.readTreeBlob(gitRev.commitSha, rel, 4096, signal);
+				if (entry.size > MAX_SYMLINK_TARGET_BYTES) {
+					throw new ToolError(
+						`Symlink '${rel}' at revision ${gitRev.rev} has a ${formatBytes(entry.size)} target, exceeding the ${formatBytes(MAX_SYMLINK_TARGET_BYTES)} limit.`,
+					);
+				}
+				const linkBlob = await gitRev.repo.readTreeBlob(gitRev.commitSha, rel, MAX_SYMLINK_TARGET_BYTES, signal);
 				const linkTarget = linkBlob.data.toString("utf8");
 				return toolResult<ReadToolDetails>({ rev: gitRev.rev })
 					.text(`Symlink at ${rel} (${gitRev.rev}) -> ${linkTarget}`)
@@ -2664,8 +2674,9 @@ export class ReadTool implements AgentTool<typeof readSchema, ReadToolDetails>, 
 		const spillTarget = located && parseSpillUrl(located.url) !== undefined ? located.url : undefined;
 		const contextMaxColumns = resolveOutputMaxColumns(this.session.settings);
 		const maxColumns = spillTarget ? 0 : contextMaxColumns;
-		// In-body continuation hints name the URL for located reads, so paging stays on the URL.
-		const selectorBase = located?.url ?? options.displayPath ?? "";
+		// In-body continuation hints name the URL for located reads, so paging stays on the URL. Any other
+		// read pages with a bare selector: a revision read's path alone would page the working-tree file.
+		const selectorBase = located?.url ?? "";
 
 		// One suffix-glob memo per read call — archive, sqlite, and plain-path
 		// resolution share misses instead of re-globbing the workspace.

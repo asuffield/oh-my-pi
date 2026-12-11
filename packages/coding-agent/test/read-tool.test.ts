@@ -5,6 +5,8 @@ import type { ImageContent } from "@oh-my-pi/pi-ai";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import { getEditStore } from "@oh-my-pi/pi-coding-agent/edit/store";
 import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { resolveApproval } from "@oh-my-pi/pi-coding-agent/tools/approval";
+import { approvalGrantKey, getApprovalGrants } from "@oh-my-pi/pi-coding-agent/tools/approval-cache";
 import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { TempDir } from "@oh-my-pi/pi-utils";
 const TINY_PNG_BASE64 =
@@ -35,6 +37,15 @@ it("resolves registered image attachments and lists their URIs for unknown ids",
 
 function runGit(cwd: string, ...args: string[]): string {
 	const proc = Bun.spawnSync(["git", ...args], { cwd, stdout: "pipe", stderr: "pipe" });
+	if (proc.exitCode !== 0) {
+		throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString("utf8")}`);
+	}
+	return proc.stdout.toString("utf8").trim();
+}
+
+/** `git` with `input` on stdin, for plumbing that builds trees no worktree can hold. */
+function runGitWithInput(cwd: string, input: string, ...args: string[]): string {
+	const proc = Bun.spawnSync(["git", ...args], { cwd, stdin: Buffer.from(input), stdout: "pipe", stderr: "pipe" });
 	if (proc.exitCode !== 0) {
 		throw new Error(`git ${args.join(" ")} failed: ${proc.stderr.toString("utf8")}`);
 	}
@@ -144,5 +155,41 @@ describe("ReadTool with rev", () => {
 		expect(hashImage.content.some(c => c.type === "image")).toBe(true);
 		expect(hashImage.details?.rev).toBe("feat/unified-selector");
 		expect(hashImage.details?.resolvedPath).toBeUndefined();
+	});
+
+	it("reads a tree entry literally named like an archive member", async () => {
+		const blob = runGitWithInput(repoDir, "member text\n", "hash-object", "-w", "--stdin");
+		const tree = runGitWithInput(repoDir, `100644 blob ${blob}\tbackup.zip:notes\n`, "mktree");
+		const commit = runGit(repoDir, "commit-tree", tree, "-m", "archive-like literal name");
+
+		const result = await new ReadTool(makeSession()).execute("read-literal", {
+			path: "backup.zip:notes",
+			rev: commit,
+		});
+		expect(result.content.map(c => (c.type === "text" ? c.text : "")).join("\n")).toContain("member text");
+	});
+
+	it("lets a grant for one range at a revision cover every range of that file there", () => {
+		const tool = new ReadTool(makeSession());
+		const grants = getApprovalGrants(dir.join("agent"), "s1");
+		for (const key of tool.approvalCacheTargets({ path: "a.ts:10-20", rev: "HEAD" }) ?? []) {
+			grants.record(approvalGrantKey("read", key), "read", "session");
+		}
+		const resolve = (args: object) => resolveApproval(tool, args, "always-ask-cached", {}, grants).policy;
+		expect(resolve({ path: "a.ts:30-40", rev: "HEAD" })).toBe("allow");
+		expect(resolve({ path: "a.ts", rev: "HEAD" })).toBe("allow");
+		expect(resolve({ path: "a.ts:30-40", rev: "main" })).toBe("prompt");
+	});
+
+	it("reads a selector-shaped suffix at a revision as a selector even when a literal entry has that name", async () => {
+		const notes = runGitWithInput(repoDir, "first\nsecond\n", "hash-object", "-w", "--stdin");
+		const literal = runGitWithInput(repoDir, "literal entry\n", "hash-object", "-w", "--stdin");
+		const tree = runGitWithInput(repoDir, `100644 blob ${notes}\tnotes\n100644 blob ${literal}\tnotes:1\n`, "mktree");
+		const commit = runGit(repoDir, "commit-tree", tree, "-m", "selector-shaped literal name");
+
+		const result = await new ReadTool(makeSession()).execute("read-selector", { path: "notes:1", rev: commit });
+		const text = result.content.map(c => (c.type === "text" ? c.text : "")).join("\n");
+		expect(text).toContain("first");
+		expect(text).not.toContain("literal entry");
 	});
 });

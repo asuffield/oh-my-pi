@@ -4,7 +4,7 @@
  * URL shapes:
  * - `git://` — compact overview: HEAD state, working tree summary, local branches (capped at 20), worktrees, tags, and recent commits.
  * - `git://status` — structured working-tree status (`?untracked=no|normal|all`, `?path=<p>`).
- * - `git://log[/<rev>|<a..b>|<a...b>]` — commit history (`?limit=<n>`, `?path=<p>`, `?grep=<text>`).
+ * - `git://log[/<rev>|<a..b>]` — commit history (`?limit=<n>`, `?path=<p>`, `?grep=<text>`).
  * - `git://commit/<rev>` — commit metadata, diff stats, and patch (`?stat=1`, `?path=<p>`; >64 KiB spills to `local://<N>.log`).
  * - `git://branch/<name>` — branch tip commit, ahead/behind vs default branch, and recent commits.
  * - `git://tag/<name>` — tag target commit details and co-located tags.
@@ -39,6 +39,7 @@ import type {
 } from "./types";
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const INLINE_PATCH_BYTES = 64 * 1024;
 const MAX_RENDERED_PATCH_BYTES = 64 * 1024 * 1024;
 const MAX_DIFF_INPUT_BYTES = 256 * 1024 * 1024;
@@ -275,7 +276,9 @@ function formatNumstat(entries: readonly VcsNumstatEntry[]): string[] {
 	let totalRemoved = 0;
 	const lines: string[] = [];
 	for (const entry of entries) {
-		if (entry.added === undefined && entry.removed === undefined) {
+		if (entry.skipped) {
+			lines.push(`- \`${entry.path}\` (skipped: exceeds diff input limit)`);
+		} else if (entry.added === undefined && entry.removed === undefined) {
 			lines.push(`- \`${entry.path}\` (binary)`);
 		} else {
 			const added = entry.added ?? 0;
@@ -471,6 +474,15 @@ async function renderPatchSection(
 					};
 				}
 			}
+			if (canSpill) {
+				return {
+					lines: [
+						"",
+						`[Patch (${formatBytes(patchBytes)}) exceeds the 64 KiB inline limit and could not be saved to an artifact; stats only. Append ?path=<path> to scope.]`,
+					],
+					notes: ["Patch omitted: larger than 64 KiB and the artifact could not be saved"],
+				};
+			}
 			return {
 				lines: ["", "[Patch exceeds 64 KiB; stats only. Append ?path=<path> to scope.]"],
 				notes: ["Patch omitted: larger than 64 KiB"],
@@ -496,6 +508,25 @@ async function renderPatchSection(
 	}
 }
 
+const STATS_TOO_LARGE = "[Stats unavailable: diff exceeds limits.]";
+
+/**
+ * Per-file stats, or `undefined` when they exceed the backend's capture limit
+ * (the `git diff --numstat` subprocess used for reftable repositories).
+ */
+async function loadNumstat(
+	repo: VcsGitRepo,
+	options: VcsDiffOptions,
+	signal: AbortSignal | undefined,
+): Promise<VcsNumstatEntry[] | undefined> {
+	try {
+		return await repo.numstat(options, signal);
+	} catch (err) {
+		if (!vcs.isVcsError(err) || err.code !== "OutputTooLarge") throw err;
+		return undefined;
+	}
+}
+
 async function resolveCommit(
 	repo: VcsGitRepo,
 	rev: string,
@@ -516,13 +547,12 @@ async function resolveCommit(
 	const diffOptions: VcsDiffOptions = {
 		base: diffBase,
 		head: details.sha,
-		maxBytes: MAX_RENDERED_PATCH_BYTES,
 		maxInputBytes: MAX_DIFF_INPUT_BYTES,
 		skipLargeFiles: true,
 		...(files.length > 0 ? { files } : {}),
 	};
 	const [statsResult, patchResult] = await Promise.all([
-		repo.numstat(diffOptions, signal).then(
+		loadNumstat(repo, diffOptions, signal).then(
 			stats => ({ ok: true as const, stats }),
 			err => ({ ok: false as const, err }),
 		),
@@ -534,6 +564,17 @@ async function resolveCommit(
 				),
 	]);
 
+	// A commit at a shallow-clone boundary has parents that were never fetched, so
+	// its diff cannot be computed; every other failure is real and propagates.
+	const failure = !statsResult.ok ? statsResult.err : !patchResult.ok ? patchResult.err : undefined;
+	const shallowBoundary =
+		failure !== undefined &&
+		!signal?.aborted &&
+		details.parents.length > 0 &&
+		(await isShallowBoundary(repo, details.sha));
+	if (failure !== undefined && !shallowBoundary) throw failure;
+	const unavailable = "unavailable: shallow clone boundary, parent commit not fetched";
+
 	const subject = commitSubject(details.message);
 	const heading = subject
 		? `# Commit \`${shortSha(details.sha)}\`: ${subject}`
@@ -541,34 +582,44 @@ async function resolveCommit(
 	const lines: string[] = [heading, "", ...formatCommitMetadata(details)];
 
 	const notes: string[] = [];
-	if (statsResult.ok) {
+	if (!statsResult.ok) {
+		lines.push("", "## Stats", `[Stats ${unavailable}.]`);
+		notes.push(`Stats ${unavailable}`);
+	} else if (statsResult.stats === undefined) {
+		lines.push("", "## Stats", STATS_TOO_LARGE);
+	} else {
 		const statLines = formatNumstat(statsResult.stats);
 		if (statLines.length > 0) {
 			lines.push("", "## Stats", ...statLines);
 		} else if (files.length > 0) {
 			lines.push("", `No changes matching path filter: ${files.map(file => `\`${file}\``).join(", ")}.`);
 		}
-	} else if (details.parents.length > 0) {
-		lines.push("", "## Stats", "[Stats unavailable (shallow commit boundary or diff error).]");
-		notes.push("Stats unavailable");
-	} else {
-		throw statsResult.err;
 	}
 
 	if (patchResult.ok) {
 		notes.push(...patchResult.section.notes);
 		lines.push(...patchResult.section.lines);
-	} else if (details.parents.length > 0) {
-		lines.push("", "## Patch", "[Patch unavailable (shallow commit boundary or diff error).]");
-		notes.push("Patch unavailable");
 	} else {
-		throw patchResult.err;
+		lines.push("", "## Patch", `[Patch ${unavailable}.]`);
+		notes.push(`Patch ${unavailable}`);
 	}
 
 	return buildResource(url, lines.join("\n"), {
-		immutable: FULL_SHA_RE.test(rev),
+		immutable: FULL_SHA_RE.test(rev) && !shallowBoundary,
 		notes,
 	});
+}
+
+/** Whether `sha` is listed in the repository's `shallow` file (a shallow-clone boundary). */
+async function isShallowBoundary(repo: VcsGitRepo, sha: string): Promise<boolean> {
+	let text: string;
+	try {
+		text = await fs.readFile(path.join(repo.info().commonDir, "shallow"), "utf8");
+	} catch (err) {
+		if (err instanceof Error && (err as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw err;
+	}
+	return text.split("\n").some(line => line.trim() === sha);
 }
 
 async function resolveDiff(
@@ -585,10 +636,15 @@ async function resolveDiff(
 	let heading: string;
 	let immutable = false;
 	switch (mode) {
-		case "uncommitted":
-			options = { base: "HEAD" };
-			heading = "Uncommitted changes (HEAD → working tree)";
+		case "uncommitted": {
+			// An unborn HEAD has no tree; everything tracked is new relative to the empty tree.
+			const headCommit = (await repo.head(signal)).commit;
+			options = { base: headCommit ?? EMPTY_TREE };
+			heading = headCommit
+				? "Uncommitted changes (HEAD → working tree)"
+				: "Uncommitted changes (unborn HEAD → working tree)";
 			break;
+		}
 		case "staged":
 			options = { cached: true };
 			heading = "Staged changes (HEAD → index)";
@@ -625,47 +681,17 @@ async function resolveDiff(
 		options.files = files;
 	}
 
-	const numstatOptions: VcsDiffOptions = {
-		...options,
-		maxBytes: MAX_RENDERED_PATCH_BYTES,
-		maxInputBytes: MAX_DIFF_INPUT_BYTES,
-		skipLargeFiles: true,
-	};
-	let stats: VcsNumstatEntry[];
-	let statsUnavailable = false;
-	if (mode === "uncommitted" || mode === "staged") {
-		try {
-			stats = await repo.numstat(numstatOptions, signal);
-		} catch (err) {
-			if (signal?.aborted) throw err;
-			if (vcs.isVcsError(err) && err.code === "OutputTooLarge") {
-				stats = [];
-				statsUnavailable = true;
-			} else {
-				const headState = await repo.head(signal).catch(() => null);
-				if (headState && headState.commit === undefined) {
-					stats = [];
-				} else {
-					throw err;
-				}
-			}
-		}
-	} else {
-		try {
-			stats = await repo.numstat(numstatOptions, signal);
-		} catch (err) {
-			if (!vcs.isVcsError(err) || err.code !== "OutputTooLarge") throw err;
-			stats = [];
-			statsUnavailable = true;
-		}
-	}
+	const stats = await loadNumstat(
+		repo,
+		{ ...options, maxInputBytes: MAX_DIFF_INPUT_BYTES, skipLargeFiles: true },
+		signal,
+	);
 	const lines: string[] = [`# ${heading}`, ""];
-	if (!statsUnavailable && stats.length === 0) {
+	if (stats === undefined) {
+		lines.push(STATS_TOO_LARGE);
+	} else if (stats.length === 0) {
 		lines.push("No changes.");
 		return buildResource(url, lines.join("\n"), { immutable });
-	}
-	if (statsUnavailable) {
-		lines.push("[Stats unavailable: diff exceeds limits.]");
 	} else {
 		lines.push(...formatNumstat(stats));
 	}

@@ -6,6 +6,7 @@ use std::{
 };
 
 use gix::bstr::ByteSlice;
+use tokio_util::sync::CancellationToken;
 
 use super::{
 	GitRepo,
@@ -670,8 +671,13 @@ impl GitRepo {
 	}
 
 	/// Return structured commit log entries with optional range, path, and
-	/// case-insensitive message substring filters.
-	pub fn log_commits(&self, options: &LogOptions) -> Result<Vec<LogEntry>> {
+	/// case-insensitive message substring filters. `cancel` stops the
+	/// in-process walk with [`Error::Canceled`].
+	pub fn log_commits(
+		&self,
+		options: &LogOptions,
+		cancel: &CancellationToken,
+	) -> Result<Vec<LogEntry>> {
 		if options.limit == 0 {
 			return Ok(Vec::new());
 		}
@@ -787,10 +793,9 @@ impl GitRepo {
 			.map(|p| p.trim_matches('/'))
 			.filter(|p| !p.is_empty());
 		let mut out = Vec::new();
-		const MAX_IN_PROCESS_LOG_SCAN: usize = 50_000;
-		for (scanned, item) in walk.enumerate() {
-			if scanned >= MAX_IN_PROCESS_LOG_SCAN {
-				break;
+		for item in walk {
+			if cancel.is_cancelled() {
+				return Err(Error::Canceled);
 			}
 			let info = item.map_err(|err| Error::backend("git log", err))?;
 			let commit = repo
@@ -1304,9 +1309,9 @@ impl GitRepo {
 		let size = match kind {
 			TreeNodeKind::Blob | TreeNodeKind::Symlink => repo
 				.try_find_header(entry.oid)
-				.ok()
-				.flatten()
-				.map_or(0, |header| header.size()),
+				.map_err(|err| Error::backend("git tree", err))?
+				.ok_or_else(|| Error::ObjectNotFound { spec: format!("{rev}:{clean}") })?
+				.size(),
 			TreeNodeKind::Tree | TreeNodeKind::Submodule => 0,
 		};
 		Ok(Some(TreeEntryInfo { kind, size }))
@@ -1339,7 +1344,6 @@ impl GitRepo {
 			entries.push(TreeDirEntry {
 				name: item.filename().to_str_lossy().into_owned(),
 				kind: entry_kind(item.mode()),
-				mode: u32::from(item.mode().value()),
 			});
 		}
 		entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -2638,7 +2642,8 @@ mod tests {
 		commit(root, "src/topic.ts", "export const t = 3;\n", "feat: topic change")?;
 		git(root, &["checkout", "main"])?;
 
-		let all = repo.log_commits(&LogOptions { limit: 10, ..Default::default() })?;
+		let cancel = CancellationToken::new();
+		let all = repo.log_commits(&LogOptions { limit: 10, ..Default::default() }, &cancel)?;
 		assert_eq!(all.iter().map(|e| e.subject.as_str()).collect::<Vec<_>>(), vec![
 			"docs: update readme",
 			"fix: patch beta",
@@ -2650,7 +2655,7 @@ mod tests {
 		assert!(!all[0].short_sha.is_empty());
 		assert!(all[0].date.contains('T'));
 
-		let limited = repo.log_commits(&LogOptions { limit: 2, ..Default::default() })?;
+		let limited = repo.log_commits(&LogOptions { limit: 2, ..Default::default() }, &cancel)?;
 		assert_eq!(
 			limited
 				.iter()
@@ -2659,12 +2664,15 @@ mod tests {
 			vec!["docs: update readme", "fix: patch beta"]
 		);
 
-		let topic_log = repo.log_commits(&LogOptions {
-			rev: Some("topic".to_owned()),
-			base: Some("main".to_owned()),
-			limit: 10,
-			..Default::default()
-		})?;
+		let topic_log = repo.log_commits(
+			&LogOptions {
+				rev: Some("topic".to_owned()),
+				base: Some("main".to_owned()),
+				limit: 10,
+				..Default::default()
+			},
+			&cancel,
+		)?;
 		assert_eq!(
 			topic_log
 				.iter()
@@ -2673,11 +2681,10 @@ mod tests {
 			vec!["feat: topic change"]
 		);
 
-		let dir_filtered = repo.log_commits(&LogOptions {
-			path: Some("src".to_owned()),
-			limit: 10,
-			..Default::default()
-		})?;
+		let dir_filtered = repo.log_commits(
+			&LogOptions { path: Some("src".to_owned()), limit: 10, ..Default::default() },
+			&cancel,
+		)?;
 		assert_eq!(
 			dir_filtered
 				.iter()
@@ -2686,11 +2693,10 @@ mod tests {
 			vec!["fix: patch beta", "feat: add alpha"]
 		);
 
-		let file_filtered = repo.log_commits(&LogOptions {
-			path: Some("src/a.ts".to_owned()),
-			limit: 10,
-			..Default::default()
-		})?;
+		let file_filtered = repo.log_commits(
+			&LogOptions { path: Some("src/a.ts".to_owned()), limit: 10, ..Default::default() },
+			&cancel,
+		)?;
 		assert_eq!(
 			file_filtered
 				.iter()
@@ -2699,11 +2705,10 @@ mod tests {
 			vec!["feat: add alpha"]
 		);
 
-		let grepped = repo.log_commits(&LogOptions {
-			grep: Some("BETA".to_owned()),
-			limit: 10,
-			..Default::default()
-		})?;
+		let grepped = repo.log_commits(
+			&LogOptions { grep: Some("BETA".to_owned()), limit: 10, ..Default::default() },
+			&cancel,
+		)?;
 		assert_eq!(
 			grepped
 				.iter()
@@ -2726,11 +2731,10 @@ mod tests {
 		commit(root, "README.md", "two\n", "docs: advance main")?;
 		git(root, &["merge", "--no-ff", "side", "-m", "Merge side"])?;
 
-		let entries = repo.log_commits(&LogOptions {
-			path: Some("src/a.txt".to_owned()),
-			limit: 10,
-			..Default::default()
-		})?;
+		let entries = repo.log_commits(
+			&LogOptions { path: Some("src/a.txt".to_owned()), limit: 10, ..Default::default() },
+			&CancellationToken::new(),
+		)?;
 		assert_eq!(
 			entries
 				.iter()
@@ -2777,10 +2781,10 @@ mod tests {
 				.collect::<Vec<_>>(),
 			vec![("README.md", TreeNodeKind::Blob), ("sub", TreeNodeKind::Tree)]
 		);
-		let sub_entries = repo.read_tree_dir("HEAD", "sub")?;
 		#[cfg(unix)]
 		assert_eq!(
-			sub_entries
+			repo
+				.read_tree_dir("HEAD", "sub")?
 				.iter()
 				.map(|e| (e.name.as_str(), e.kind))
 				.collect::<Vec<_>>(),
