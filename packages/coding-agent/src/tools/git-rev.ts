@@ -1,10 +1,12 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
-import { type VcsGitRepo } from "@oh-my-pi/pi-natives";
+import { type GitTreeTarget, type VcsGitRepo, VcsTreeNodeKind } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
+import { resolveEquivalentPath } from "@oh-my-pi/pi-utils";
 import { InternalUrlRouter } from "../internal-urls";
+import { UrlFsError } from "../internal-urls/url-filesystem";
 import type { ToolSession } from ".";
 import { isReadableUrlPath } from "./details/read";
+import { resolveToCwd, type SearchScopeStatFs } from "./path-utils";
 import { ToolError } from "./tool-errors";
 
 export interface ResolvedGitRev {
@@ -12,6 +14,63 @@ export interface ResolvedGitRev {
 	repoRoot: string;
 	rev: string;
 	commitSha: string;
+	gitTree: GitTreeTarget;
+	scopeFs: SearchScopeStatFs;
+}
+
+export interface HistoricalApprovalTarget {
+	key: string;
+	kind: "file" | "directory" | "unknown";
+}
+
+/**
+ * Resolve `target` at `rev` synchronously for `always-ask-cached` and
+ * `tools.restrictedFolders`, following committed historical symlinks without
+ * canonicalizing worktree symlinks inside the repository.
+ */
+export function resolveHistoricalApprovalTargetSync(
+	cwd: string,
+	rev: string,
+	target: string,
+	options: { followFinal: boolean },
+): HistoricalApprovalTarget | undefined {
+	const trimmedTarget = target.trim();
+	if (trimmedTarget.length === 0) return undefined;
+	const router = InternalUrlRouter.instance();
+	const normalizedUrl = router.normalize(trimmedTarget);
+	if (router.canHandle(normalizedUrl)) return { key: normalizedUrl, kind: "unknown" };
+	if (isReadableUrlPath(trimmedTarget)) return { key: trimmedTarget, kind: "unknown" };
+	let abs: string;
+	try {
+		abs = resolveToCwd(target, cwd);
+	} catch {
+		return { key: target, kind: "unknown" };
+	}
+	let resolvedAbs = path.resolve(abs);
+	let kind: HistoricalApprovalTarget["kind"] = "unknown";
+	const repo = vcs.git(cwd);
+	if (repo) {
+		const repoRoot = repo.info().repoRoot;
+		try {
+			const rel = toRepoRelPath(repoRoot, abs);
+			const canonicalRoot = resolveEquivalentPath(repoRoot, { throughMissing: true });
+			const trimmedRev = rev.trim();
+			let resolved: { path: string; kind: VcsTreeNodeKind } | null = null;
+			if (trimmedRev.length > 0 && !trimmedRev.startsWith("-")) {
+				try {
+					resolved = repo.resolveTreePathSync(trimmedRev, rel, options.followFinal) ?? null;
+				} catch {
+					resolved = null;
+				}
+			}
+			const effectiveRel = resolved ? resolved.path : rel;
+			resolvedAbs = effectiveRel ? path.join(canonicalRoot, ...effectiveRel.split("/")) : canonicalRoot;
+			kind = resolved === null ? "unknown" : resolved.kind === VcsTreeNodeKind.Tree ? "directory" : "file";
+		} catch {
+			// Path escapes repoRoot; keep lexical path without worktree leaf canonicalization.
+		}
+	}
+	return { key: process.platform === "win32" ? resolvedAbs.toLowerCase() : resolvedAbs, kind };
 }
 
 /** Resolve `rev` against the session's git repository once, failing cleanly if missing. */
@@ -33,28 +92,31 @@ export async function resolveGitRev(session: ToolSession, rev: string, signal?: 
 		throw new ToolError(`Git revision not found: ${trimmed}`);
 	}
 	const repoRoot = repo.info().repoRoot;
+	const scopeFs: SearchScopeStatFs = {
+		async stat(target: string): Promise<{ type: "file" | "directory" | "other"; size: number }> {
+			const absTarget = path.resolve(cwd, target);
+			const rel = toRepoRelPath(repoRoot, absTarget);
+			const resolved = await repo.resolveTreePath(commitSha, rel, true, signal);
+			if (!resolved) {
+				throw new UrlFsError("ENOENT", `Path not found at git revision ${trimmed}: ${rel || "."}`);
+			}
+			const type =
+				resolved.kind === VcsTreeNodeKind.Tree
+					? "directory"
+					: resolved.kind === VcsTreeNodeKind.Blob
+						? "file"
+						: "other";
+			return { type, size: resolved.size };
+		},
+	};
 	return {
 		repo,
 		repoRoot,
 		rev: trimmed,
 		commitSha,
+		gitTree: { repoRoot, rev: commitSha },
+		scopeFs,
 	};
-}
-
-function canonicalizeWithMissingTail(targetPath: string): string {
-	const missingSegments: string[] = [];
-	let current = path.resolve(targetPath);
-	while (true) {
-		try {
-			const real = fs.realpathSync(current);
-			return missingSegments.length === 0 ? real : path.join(real, ...missingSegments.reverse());
-		} catch {
-			const parent = path.dirname(current);
-			if (parent === current) return path.resolve(targetPath);
-			missingSegments.push(path.basename(current));
-			current = parent;
-		}
-	}
 }
 
 /** Compute a POSIX repo-relative path for `absPath`, rejecting escapes outside `repoRoot`. */
@@ -67,28 +129,24 @@ export function toRepoRelPath(repoRoot: string, absPath: string): string {
 		return lexicalRel.split(path.sep).join("/");
 	}
 
-	// Reconcile root aliases (e.g. macOS /var -> /private/var) by canonicalizing
-	// `repoRoot` and walking existing strict ancestors of `resolvedTarget`, never
-	// calling `realpathSync` on the target leaf itself (which could follow an
-	// unrelated worktree symlink when the historical tree has a regular file).
-	const realRoot = canonicalizeWithMissingTail(resolvedRoot);
+	// Reconcile root aliases (e.g. macOS /var -> /private/var, Windows 8.3/extended prefixes)
+	// via resolveEquivalentPath on the root and strict ancestors of `resolvedTarget`, never
+	// canonicalizing the target leaf itself (which could follow an unrelated worktree symlink
+	// when the historical tree has a regular file).
+	const realRoot = resolveEquivalentPath(resolvedRoot, { throughMissing: true });
 	const tail: string[] = [path.basename(resolvedTarget)];
 	let cur = path.dirname(resolvedTarget);
 	while (true) {
-		try {
-			const realCur = fs.realpathSync(cur);
-			if (realCur === realRoot) {
-				return tail.join("/");
-			}
-			const subRel = path.relative(realRoot, realCur);
-			if (subRel !== "" && subRel !== ".." && !subRel.startsWith(`..${path.sep}`) && !path.isAbsolute(subRel)) {
-				return [...subRel.split(path.sep), ...tail].join("/");
-			}
-			if (tail.length === 1 && path.join(realCur, tail[0]) === realRoot) {
-				return "";
-			}
-		} catch {
-			// Ancestor does not exist in worktree; continue walking up.
+		const realCur = resolveEquivalentPath(cur);
+		if (realCur === realRoot) {
+			return tail.join("/");
+		}
+		const subRel = path.relative(realRoot, realCur);
+		if (subRel !== "" && subRel !== ".." && !subRel.startsWith(`..${path.sep}`) && !path.isAbsolute(subRel)) {
+			return [...subRel.split(path.sep), ...tail].join("/");
+		}
+		if (tail.length === 1 && path.join(realCur, tail[0]) === realRoot) {
+			return "";
 		}
 		const parent = path.dirname(cur);
 		if (parent === cur) break;

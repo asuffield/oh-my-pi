@@ -216,12 +216,28 @@ pub struct TreeEntryInfo {
 	pub size: u64,
 }
 
+/// Resolved entry inside a git tree after following committed symlinks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTreeEntry {
+	pub path: String,
+	pub kind: TreeNodeKind,
+	/// Blob or symlink byte size (`0` for trees and submodules).
+	pub size: u64,
+}
+
 /// One immediate child entry of a git tree directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeDirEntry {
 	pub name: String,
 	pub kind: TreeNodeKind,
+}
+
+/// Input entry for [`crate::git::GitRepo::build_tree`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeBuildEntry {
 	pub mode: u32,
+	pub name: String,
+	pub oid:  String,
 }
 
 /// Per-file added/removed line counts (`diff --numstat`).
@@ -229,10 +245,13 @@ pub struct TreeDirEntry {
 pub struct NumstatEntry {
 	/// Worktree-relative path (new path for renames).
 	pub path:    String,
-	/// Added lines; `None` for binary files.
+	/// Added lines; `None` for binary or skipped files.
 	pub added:   Option<u32>,
-	/// Removed lines; `None` for binary files.
+	/// Removed lines; `None` for binary or skipped files.
 	pub removed: Option<u32>,
+	/// Not counted because its input blobs exceeded
+	/// [`DiffOptions::max_input_bytes`] with [`DiffOptions::skip_large_files`].
+	pub skipped: bool,
 }
 
 /// One same-path change between blobs already stored in the object database.
@@ -271,7 +290,8 @@ pub struct DiffOptions {
 	pub binary:           bool,
 	/// Refuse with [`crate::Error::OutputTooLarge`] once the rendered patch
 	/// output exceeds this many bytes. Rendering stops at the first change
-	/// that crosses the cap. For pre-render input blob memory guarding, see
+	/// that crosses the cap. Only patch-text operations honor it; numstat
+	/// ignores it. For pre-render input blob memory guarding, see
 	/// [`Self::max_input_bytes`].
 	pub max_bytes:        Option<usize>,
 	/// Pre-render input blob memory guard in bytes on the in-process `gix`

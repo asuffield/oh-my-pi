@@ -4,30 +4,34 @@
  * URL shapes:
  * - `git://` — compact overview: HEAD state, working tree summary, local branches (capped at 20), worktrees, tags, and recent commits.
  * - `git://status` — structured working-tree status (`?untracked=no|normal|all`, `?path=<p>`).
- * - `git://log[/<rev>|<a..b>|<a...b>]` — commit history (`?limit=<n>`, `?path=<p>`, `?grep=<text>`).
+ * - `git://log[/<rev>|<a..b>]` — commit history (`?limit=<n>`, `?path=<p>`, `?grep=<text>`).
  * - `git://commit/<rev>` — commit metadata, diff stats, and patch (`?stat=1`, `?path=<p>`; >64 KiB spills to `local://<N>.log`).
  * - `git://branch/<name>` — branch tip commit, ahead/behind vs default branch, and recent commits.
  * - `git://tag/<name>` — tag target commit details and co-located tags.
  * - `git://diff[/staged|/unstaged|<base>|<a..b>|<a...b>]` — stats and patch (`?stat=1`, `?path=<p>`; >64 KiB spills to `local://<N>.log`).
+ * - `git://show/<rev>:<path>` — a file or directory as of `<rev>`, path from the repository root.
  * - `git://<rev>` — friendly fallback resolving any revision as a commit.
  */
 import * as fs from "node:fs/promises";
 import * as path from "node:path";
-import type {
-	VcsCommitDetails,
-	VcsDiffOptions,
-	VcsGitRepo,
-	VcsHeadState,
-	VcsLogEntry,
-	VcsNumstatEntry,
-	VcsStatusOptions,
+import {
+	type VcsCommitDetails,
+	type VcsDiffOptions,
+	type VcsGitRepo,
+	type VcsHeadState,
+	type VcsLogEntry,
+	type VcsNumstatEntry,
+	type VcsStatusOptions,
+	VcsTreeNodeKind,
 } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
 import { formatBytes, spillUrl } from "@oh-my-pi/pi-utils";
 import { parsePositiveDecimalInt } from "../tools/gh-common";
+import { decodeUtf8Text } from "../tools/read-format";
 import { saveOutputArtifact } from "../tools/streaming-output";
 import gitDoc from "../prompts/internal-urls/git.md" with { type: "text" };
 import gitReferenceDoc from "../prompts/internal-urls/git-reference.md" with { type: "text" };
+import { contentTypeForPath, formatDirectoryListing } from "./filesystem-resource";
 import { resolveCwd } from "./forge-diff";
 import type {
 	InternalResource,
@@ -39,6 +43,7 @@ import type {
 } from "./types";
 
 const FULL_SHA_RE = /^[0-9a-f]{40}$/i;
+const EMPTY_TREE = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 const INLINE_PATCH_BYTES = 64 * 1024;
 const MAX_RENDERED_PATCH_BYTES = 64 * 1024 * 1024;
 const MAX_DIFF_INPUT_BYTES = 256 * 1024 * 1024;
@@ -51,6 +56,10 @@ const LOG_LIMIT_MAX = 200;
 const COMPLETE_BRANCH_LIMIT = 50;
 const COMPLETE_COMMIT_LIMIT = 20;
 const COMPLETE_TAG_LIMIT = 30;
+/** Largest blob `git://show` loads. */
+const MAX_SHOW_BLOB_BYTES = 32 * 1024 * 1024;
+/** A symlink blob holds only its target path; anything larger is not a target worth loading. */
+const MAX_SYMLINK_TARGET_BYTES = 4096;
 
 type ParsedGitUrl =
 	| { kind: "overview" }
@@ -60,6 +69,7 @@ type ParsedGitUrl =
 	| { kind: "branch"; name: string }
 	| { kind: "tag"; name: string }
 	| { kind: "diff"; mode: GitDiffMode; base?: string; head?: string }
+	| { kind: "show"; rev: string; path: string }
 	| { kind: "rev"; rev: string };
 
 /** What `git://diff[/…]` compares. */
@@ -240,8 +250,15 @@ function parseGitUrl(url: InternalUrl): ParsedGitUrl {
 		if (range) return { kind: "diff", mode: range.kind, base: range.base, head: range.head };
 		return { kind: "diff", mode: "branch", base: targetPath };
 	}
+	if (lowered === "show") {
+		// Ref names cannot contain `:`, so the first one ends the revision, as in `git show <rev>:<path>`.
+		const sep = targetPath.indexOf(":");
+		const rev = sep === -1 ? targetPath : targetPath.slice(0, sep);
+		if (!rev) throw new Error("Invalid git:// URL: expected git://show/<rev>:<path>");
+		return { kind: "show", rev, path: sep === -1 ? "" : targetPath.slice(sep + 1) };
+	}
 	if (lowered === "tree") {
-		throw new Error('git://tree/ is not supported. Use read(path="<path>", rev="<rev>") instead.');
+		throw new Error("git://tree/ is not supported. Use git://show/<rev>:<path> instead.");
 	}
 	const rev = host ? (targetPath ? `${host}/${targetPath}` : host) : targetPath;
 	return { kind: "rev", rev };
@@ -275,7 +292,9 @@ function formatNumstat(entries: readonly VcsNumstatEntry[]): string[] {
 	let totalRemoved = 0;
 	const lines: string[] = [];
 	for (const entry of entries) {
-		if (entry.added === undefined && entry.removed === undefined) {
+		if (entry.skipped) {
+			lines.push(`- \`${entry.path}\` (skipped: exceeds diff input limit)`);
+		} else if (entry.added === undefined && entry.removed === undefined) {
 			lines.push(`- \`${entry.path}\` (binary)`);
 		} else {
 			const added = entry.added ?? 0;
@@ -471,6 +490,15 @@ async function renderPatchSection(
 					};
 				}
 			}
+			if (canSpill) {
+				return {
+					lines: [
+						"",
+						`[Patch (${formatBytes(patchBytes)}) exceeds the 64 KiB inline limit and could not be saved to an artifact; stats only. Append ?path=<path> to scope.]`,
+					],
+					notes: ["Patch omitted: larger than 64 KiB and the artifact could not be saved"],
+				};
+			}
 			return {
 				lines: ["", "[Patch exceeds 64 KiB; stats only. Append ?path=<path> to scope.]"],
 				notes: ["Patch omitted: larger than 64 KiB"],
@@ -496,6 +524,25 @@ async function renderPatchSection(
 	}
 }
 
+const STATS_TOO_LARGE = "[Stats unavailable: diff exceeds limits.]";
+
+/**
+ * Per-file stats, or `undefined` when they exceed the backend's capture limit
+ * (the `git diff --numstat` subprocess used for reftable repositories).
+ */
+async function loadNumstat(
+	repo: VcsGitRepo,
+	options: VcsDiffOptions,
+	signal: AbortSignal | undefined,
+): Promise<VcsNumstatEntry[] | undefined> {
+	try {
+		return await repo.numstat(options, signal);
+	} catch (err) {
+		if (!vcs.isVcsError(err) || err.code !== "OutputTooLarge") throw err;
+		return undefined;
+	}
+}
+
 async function resolveCommit(
 	repo: VcsGitRepo,
 	rev: string,
@@ -516,13 +563,12 @@ async function resolveCommit(
 	const diffOptions: VcsDiffOptions = {
 		base: diffBase,
 		head: details.sha,
-		maxBytes: MAX_RENDERED_PATCH_BYTES,
 		maxInputBytes: MAX_DIFF_INPUT_BYTES,
 		skipLargeFiles: true,
 		...(files.length > 0 ? { files } : {}),
 	};
 	const [statsResult, patchResult] = await Promise.all([
-		repo.numstat(diffOptions, signal).then(
+		loadNumstat(repo, diffOptions, signal).then(
 			stats => ({ ok: true as const, stats }),
 			err => ({ ok: false as const, err }),
 		),
@@ -534,6 +580,17 @@ async function resolveCommit(
 				),
 	]);
 
+	// A commit at a shallow-clone boundary has parents that were never fetched, so
+	// its diff cannot be computed; every other failure is real and propagates.
+	const failure = !statsResult.ok ? statsResult.err : !patchResult.ok ? patchResult.err : undefined;
+	const shallowBoundary =
+		failure !== undefined &&
+		!signal?.aborted &&
+		details.parents.length > 0 &&
+		(await isShallowBoundary(repo, details.sha));
+	if (failure !== undefined && !shallowBoundary) throw failure;
+	const unavailable = "unavailable: shallow clone boundary, parent commit not fetched";
+
 	const subject = commitSubject(details.message);
 	const heading = subject
 		? `# Commit \`${shortSha(details.sha)}\`: ${subject}`
@@ -541,34 +598,44 @@ async function resolveCommit(
 	const lines: string[] = [heading, "", ...formatCommitMetadata(details)];
 
 	const notes: string[] = [];
-	if (statsResult.ok) {
+	if (!statsResult.ok) {
+		lines.push("", "## Stats", `[Stats ${unavailable}.]`);
+		notes.push(`Stats ${unavailable}`);
+	} else if (statsResult.stats === undefined) {
+		lines.push("", "## Stats", STATS_TOO_LARGE);
+	} else {
 		const statLines = formatNumstat(statsResult.stats);
 		if (statLines.length > 0) {
 			lines.push("", "## Stats", ...statLines);
 		} else if (files.length > 0) {
 			lines.push("", `No changes matching path filter: ${files.map(file => `\`${file}\``).join(", ")}.`);
 		}
-	} else if (details.parents.length > 0) {
-		lines.push("", "## Stats", "[Stats unavailable (shallow commit boundary or diff error).]");
-		notes.push("Stats unavailable");
-	} else {
-		throw statsResult.err;
 	}
 
 	if (patchResult.ok) {
 		notes.push(...patchResult.section.notes);
 		lines.push(...patchResult.section.lines);
-	} else if (details.parents.length > 0) {
-		lines.push("", "## Patch", "[Patch unavailable (shallow commit boundary or diff error).]");
-		notes.push("Patch unavailable");
 	} else {
-		throw patchResult.err;
+		lines.push("", "## Patch", `[Patch ${unavailable}.]`);
+		notes.push(`Patch ${unavailable}`);
 	}
 
 	return buildResource(url, lines.join("\n"), {
-		immutable: FULL_SHA_RE.test(rev),
+		immutable: FULL_SHA_RE.test(rev) && !shallowBoundary,
 		notes,
 	});
+}
+
+/** Whether `sha` is listed in the repository's `shallow` file (a shallow-clone boundary). */
+async function isShallowBoundary(repo: VcsGitRepo, sha: string): Promise<boolean> {
+	let text: string;
+	try {
+		text = await fs.readFile(path.join(repo.info().commonDir, "shallow"), "utf8");
+	} catch (err) {
+		if (err instanceof Error && (err as NodeJS.ErrnoException).code === "ENOENT") return false;
+		throw err;
+	}
+	return text.split("\n").some(line => line.trim() === sha);
 }
 
 async function resolveDiff(
@@ -585,10 +652,15 @@ async function resolveDiff(
 	let heading: string;
 	let immutable = false;
 	switch (mode) {
-		case "uncommitted":
-			options = { base: "HEAD" };
-			heading = "Uncommitted changes (HEAD → working tree)";
+		case "uncommitted": {
+			// An unborn HEAD has no tree; everything tracked is new relative to the empty tree.
+			const headCommit = (await repo.head(signal)).commit;
+			options = { base: headCommit ?? EMPTY_TREE };
+			heading = headCommit
+				? "Uncommitted changes (HEAD → working tree)"
+				: "Uncommitted changes (unborn HEAD → working tree)";
 			break;
+		}
 		case "staged":
 			options = { cached: true };
 			heading = "Staged changes (HEAD → index)";
@@ -625,47 +697,17 @@ async function resolveDiff(
 		options.files = files;
 	}
 
-	const numstatOptions: VcsDiffOptions = {
-		...options,
-		maxBytes: MAX_RENDERED_PATCH_BYTES,
-		maxInputBytes: MAX_DIFF_INPUT_BYTES,
-		skipLargeFiles: true,
-	};
-	let stats: VcsNumstatEntry[];
-	let statsUnavailable = false;
-	if (mode === "uncommitted" || mode === "staged") {
-		try {
-			stats = await repo.numstat(numstatOptions, signal);
-		} catch (err) {
-			if (signal?.aborted) throw err;
-			if (vcs.isVcsError(err) && err.code === "OutputTooLarge") {
-				stats = [];
-				statsUnavailable = true;
-			} else {
-				const headState = await repo.head(signal).catch(() => null);
-				if (headState && headState.commit === undefined) {
-					stats = [];
-				} else {
-					throw err;
-				}
-			}
-		}
-	} else {
-		try {
-			stats = await repo.numstat(numstatOptions, signal);
-		} catch (err) {
-			if (!vcs.isVcsError(err) || err.code !== "OutputTooLarge") throw err;
-			stats = [];
-			statsUnavailable = true;
-		}
-	}
+	const stats = await loadNumstat(
+		repo,
+		{ ...options, maxInputBytes: MAX_DIFF_INPUT_BYTES, skipLargeFiles: true },
+		signal,
+	);
 	const lines: string[] = [`# ${heading}`, ""];
-	if (!statsUnavailable && stats.length === 0) {
+	if (stats === undefined) {
+		lines.push(STATS_TOO_LARGE);
+	} else if (stats.length === 0) {
 		lines.push("No changes.");
 		return buildResource(url, lines.join("\n"), { immutable });
-	}
-	if (statsUnavailable) {
-		lines.push("[Stats unavailable: diff exceeds limits.]");
 	} else {
 		lines.push(...formatNumstat(stats));
 	}
@@ -991,7 +1033,72 @@ async function resolveTag(
 }
 
 /**
- * Handler for `git://` URLs: repository overview, commits, branches, and tags.
+ * Resolves `git://show/<rev>:<path>`: one tree entry as of `<rev>`, without checking it out. UTF-8 files
+ * resolve to text; other blobs (and every PDF) resolve to bytes, which `read` decodes like a local file.
+ * Directories list their entries; symlinks and submodules describe themselves.
+ *
+ * Throws when `<rev>` does not resolve, `<path>` is missing at `<rev>`, or the blob exceeds 32 MiB.
+ */
+async function resolveShow(
+	repo: VcsGitRepo,
+	rev: string,
+	entryPath: string,
+	url: InternalUrl,
+	signal: AbortSignal | undefined,
+): Promise<InternalResource<string | Buffer>> {
+	// Reftable repositories resolve through `git rev-parse`, where a leading `-` reads as an option.
+	if (rev.startsWith("-")) throw new Error(`Invalid git revision: ${rev}`);
+	const sha = await repo.resolveRef(rev, signal);
+	if (!sha) throw new Error(`Git revision not found: ${rev}`);
+	const shown = entryPath || ".";
+	const entry = await repo.treeEntryInfo(sha, entryPath, signal);
+	if (!entry) throw new Error(`Path not found at git revision ${rev}: ${shown}`);
+
+	const resource = (content: string | Buffer, contentType: string): InternalResource<string | Buffer> => ({
+		url: url.rawHref ?? url.href,
+		content,
+		contentType,
+		size: typeof content === "string" ? Buffer.byteLength(content, "utf-8") : content.length,
+		// No edit path reaches a revision's tree, so reads never mint hashline anchors.
+		immutable: true,
+	});
+	switch (entry.kind) {
+		case VcsTreeNodeKind.Tree: {
+			const entries = await repo.readTreeDir(sha, entryPath, signal);
+			const listing = formatDirectoryListing(
+				entries.map(item => ({ name: item.name, isDirectory: item.kind === VcsTreeNodeKind.Tree })),
+			);
+			return resource(listing, "text/plain");
+		}
+		case VcsTreeNodeKind.Submodule:
+			return resource(`Submodule (gitlink) at ${shown} (${rev})`, "text/plain");
+		case VcsTreeNodeKind.Symlink: {
+			if (entry.size > MAX_SYMLINK_TARGET_BYTES) {
+				throw new Error(
+					`Symlink '${shown}' at git revision ${rev} has a ${formatBytes(entry.size)} target, exceeding the ${formatBytes(MAX_SYMLINK_TARGET_BYTES)} limit.`,
+				);
+			}
+			const { data } = await repo.readTreeBlob(sha, entryPath, MAX_SYMLINK_TARGET_BYTES, signal);
+			return resource(`Symlink at ${shown} (${rev}) -> ${data.toString("utf8")}`, "text/plain");
+		}
+		case VcsTreeNodeKind.Blob: {
+			if (entry.size > MAX_SHOW_BLOB_BYTES) {
+				throw new Error(
+					`File '${shown}' at git revision ${rev} is ${formatBytes(entry.size)}, exceeding the ${formatBytes(MAX_SHOW_BLOB_BYTES)} read limit.`,
+				);
+			}
+			const { data } = await repo.readTreeBlob(sha, entryPath, MAX_SHOW_BLOB_BYTES, signal);
+			// A PDF can be plain ASCII; as bytes, `read` still converts it.
+			const text = path.extname(entryPath).toLowerCase() === ".pdf" ? null : decodeUtf8Text(data);
+			return text === null
+				? resource(data, "application/octet-stream")
+				: resource(text, contentTypeForPath(entryPath));
+		}
+	}
+}
+
+/**
+ * Handler for `git://` URLs: repository overview, commits, branches, tags, and files at a revision.
  */
 export class GitProtocolHandler implements ProtocolHandler {
 	readonly scheme = "git";
@@ -1005,7 +1112,7 @@ export class GitProtocolHandler implements ProtocolHandler {
 		return gitReferenceDoc.trim();
 	}
 
-	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource> {
+	async resolve(url: InternalUrl, context?: ResolveContext): Promise<InternalResource<string | Buffer>> {
 		const parsed = parseGitUrl(url);
 		const cwd = resolveCwd(context);
 		const repo = vcs.git(cwd);
@@ -1029,6 +1136,8 @@ export class GitProtocolHandler implements ProtocolHandler {
 				return resolveTag(repo, parsed.name, url, signal);
 			case "diff":
 				return resolveDiff(repo, parsed.mode, parsed.base, parsed.head, url, context, signal);
+			case "show":
+				return resolveShow(repo, parsed.rev, parsed.path, url, signal);
 		}
 	}
 

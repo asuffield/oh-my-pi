@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import * as fs from "node:fs/promises";
 import * as os from "node:os";
 import * as path from "node:path";
+import { pathToFileURL } from "node:url";
 import { Settings } from "@oh-my-pi/pi-coding-agent/config/settings";
 import type { VcsGitRepo } from "@oh-my-pi/pi-natives";
 import * as vcs from "@oh-my-pi/pi-natives/vcs";
@@ -9,7 +10,12 @@ import { GitProtocolHandler, InternalUrlRouter, listGitTags } from "@oh-my-pi/pi
 import { getInternalUrlSuggestions } from "@oh-my-pi/pi-coding-agent/internal-urls/completion";
 import { removeWithRetries } from "@oh-my-pi/pi-utils";
 import { SessionManager } from "@oh-my-pi/pi-coding-agent/session/session-manager";
+import type { ToolSession } from "@oh-my-pi/pi-coding-agent/tools";
+import { ReadTool } from "@oh-my-pi/pi-coding-agent/tools/read";
 import { LeanSessionKit } from "../helpers/sdk-lean-session";
+
+const TINY_PNG_BASE64 =
+	"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==";
 
 function git(cwd: string, ...args: string[]): string {
 	const proc = Bun.spawnSync(["git", ...args], {
@@ -240,6 +246,47 @@ describe("GitProtocolHandler", () => {
 		expect(bySha.content).toContain("Initial commit");
 	});
 
+	it("reads files with selectors, directories, and images at a revision through git://show", async () => {
+		git(repoDir, "checkout", "feat/unified-selector");
+		await fs.mkdir(path.join(repoDir, "nested"));
+		await Bun.write(path.join(repoDir, "nested/x#1.png"), Buffer.from(TINY_PNG_BASE64, "base64"));
+		git(repoDir, "add", "nested");
+		git(repoDir, "commit", "-m", "Add image");
+		git(repoDir, "checkout", "main");
+
+		const session: ToolSession = {
+			cwd: repoDir,
+			hasUI: false,
+			hasEditTool: true,
+			getSessionFile: () => null,
+			getSessionSpawns: () => "*",
+			settings: Settings.isolated({ "edit.mode": "hashline", "images.noAutoResize": true }),
+		};
+		const read = new ReadTool(session);
+
+		// feature.ts exists only on the branch; a revision has no edit path, so no hashline anchors.
+		const lineResult = await read.execute("show-line", { path: "git://show/feat/unified-selector:feature.ts:1" });
+		const line = lineResult.content.map(block => (block.type === "text" ? block.text : "")).join("\n");
+		expect(line).toContain("export const feature = 1;");
+		expect(line).not.toMatch(/#[0-9A-Z]{4}/);
+
+		const root = await resolve("git://show/feat/unified-selector:");
+		expect(root.content).toContain("nested/");
+		expect(root.content).toContain("feature.ts");
+
+		const image = await read.execute("show-image", { path: "git://show/feat/unified-selector:nested/x%231.png" });
+		expect(image.content.some(block => block.type === "image")).toBe(true);
+	});
+
+	it("rejects git://show with a missing revision, an option-like revision, or a path absent at the revision", async () => {
+		await expect(resolve("git://show/:README.md")).rejects.toThrow("expected git://show/<rev>:<path>");
+		await expect(resolve("git://show/nonexistent:README.md")).rejects.toThrow("Git revision not found: nonexistent");
+		await expect(resolve("git://show/-flag:README.md")).rejects.toThrow("Invalid git revision: -flag");
+		await expect(resolve("git://show/main:feature.ts")).rejects.toThrow(
+			"Path not found at git revision main: feature.ts",
+		);
+	});
+
 	it("returns clear errors for missing refs, missing targets, and non-git directories", async () => {
 		await expect(resolve("git://commit/")).rejects.toThrow("expected git://commit/<rev>");
 		await expect(resolve("git://branch/nonexistent")).rejects.toThrow("Git branch not found: nonexistent");
@@ -290,7 +337,6 @@ describe("GitProtocolHandler", () => {
 
 		const diffRes = await resolve("git://diff");
 		expect(diffRes.content).toContain("+line 02000 MODIFIED");
-		expect(diffRes.content).not.toContain("exceeds 256 KiB");
 	});
 
 	it("spills oversized diff and commit patches (>64 KiB) to local://<N>.log", async () => {
@@ -429,7 +475,7 @@ describe("GitProtocolHandler", () => {
 
 	it("rejects git://tree/ and unknown commit revisions cleanly", async () => {
 		await expect(resolve("git://tree/main/README.md")).rejects.toThrow(
-			'git://tree/ is not supported. Use read(path="<path>", rev="<rev>") instead.',
+			"git://tree/ is not supported. Use git://show/<rev>:<path> instead.",
 		);
 		await expect(resolve("git://main/nonexistent.ts")).rejects.toThrow(
 			"Git commit 'main/nonexistent.ts' could not be resolved",
@@ -437,7 +483,32 @@ describe("GitProtocolHandler", () => {
 	});
 
 	it("rejects git://diff/nonexistent..HEAD instead of returning No changes", async () => {
-		await expect(resolve("git://diff/nonexistent..HEAD")).rejects.toThrow();
+		await expect(resolve("git://diff/nonexistent..HEAD")).rejects.toThrow(
+			'git diff revision: couldn\'t parse revision, input="nonexistent"',
+		);
+	});
+
+	it("diffs an unborn HEAD against the empty tree", async () => {
+		const unbornDir = path.join(tempDir, "unborn");
+		await fs.mkdir(unbornDir);
+		git(unbornDir, "init", "-b", "main");
+		await Bun.write(path.join(unbornDir, "first.txt"), "first line\n");
+		git(unbornDir, "add", "first.txt");
+
+		const res = await resolve("git://diff", unbornDir);
+		expect(res.content).not.toContain("No changes.");
+		expect(res.content).toContain("first.txt");
+		expect(res.content).toContain("+first line");
+	});
+
+	it("reports a shallow-clone boundary commit as unavailable and not immutable", async () => {
+		const shallowDir = path.join(tempDir, "shallow");
+		git(tempDir, "clone", "--depth", "1", "--branch", "main", pathToFileURL(repoDir).href, shallowDir);
+
+		const res = await resolve(`git://commit/${mainSecondSha}`, shallowDir);
+		expect(res.content).toContain("[Stats unavailable: shallow clone boundary, parent commit not fetched.]");
+		expect(res.content).toContain("[Patch unavailable: shallow clone boundary, parent commit not fetched.]");
+		expect(res.immutable).toBe(false);
 	});
 
 	it("parses Unicode ellipsis in git://diff/main…feat as merge-base range", async () => {
